@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const ts = require('typescript');
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText,filename);
 const {buildCashEvents,buildDockForecast,getCalendarWeeksForMonth,getCalendarWeeksForRange,isoDate} = require('../app/lib/harbor-domain.ts');
-const {mergeDockEvents,weekProjection} = require('../app/lib/dock-view.ts');
+const {mergeDockEvents} = require('../app/lib/dock-view.ts');
 const {buildProjectedAmounts} = require('../app/lib/schedule.ts');
 const {localBudgetRepo:repo} = require('../app/lib/repositories/local-budget-repo.ts');
 const store=new Map(); global.localStorage={getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value),removeItem:key=>store.delete(key)};
@@ -30,7 +30,7 @@ test('Paid bill leaves forecast and remains in history',()=>{
  const original=build().find(e=>e.itemId==='bill');const events=build([stateFor(original,{status:'cleared',clearedAt:'2026-10-11T12:00:00Z'})]);assert.equal(events.find(e=>e.itemId==='bill'&&e.weekIndex===original.weekIndex).status,'done');const forecast=buildDockForecast(events,1000,getCalendarWeeksForMonth(2026,9));assert.ok(!forecast.flatMap(w=>w.events).some(e=>e.status==='done'));
 });
 test('Intra-week negative low remains visible despite positive ending; running balances agree',()=>{
- const base=build().find(e=>e.itemId==='bill');const events=[{...base,id:'out',date:new Date(2026,9,12),amount:1400},{...base,id:'in',kind:'income',date:new Date(2026,9,15),amount:2200}];const week=buildDockForecast(events,1000,getCalendarWeeksForRange(new Date(2026,9,11),1))[0];assert.equal(week.lowest,-400);assert.equal(week.ending,1800);assert.deepEqual(weekProjection(week).filter(p=>p.event).map(p=>p.balance),[-400,1800]);
+ const base=build().find(e=>e.itemId==='bill');const events=[{...base,id:'out',date:new Date(2026,9,12),amount:1400},{...base,id:'in',kind:'income',date:new Date(2026,9,15),amount:2200}];const week=buildDockForecast(events,1000,getCalendarWeeksForRange(new Date(2026,9,11),1))[0];assert.equal(week.lowest,-400);assert.equal(week.ending,1800);assert.deepEqual(week.points.filter(p=>p.event).map(p=>p.balance),[-400,1800]);
 });
 test('Changing horizon retains preceding cash flow rather than resetting checking at future windows',()=>{
  const events=build();const short=buildDockForecast(events,1000,getCalendarWeeksForRange(new Date(2026,9,1),4));for(const count of [8,12]){const long=buildDockForecast(events,1000,getCalendarWeeksForRange(new Date(2026,9,1),count));assert.deepEqual(long.slice(0,4),short);assert.equal(long[4].starting,short[3].ending);}

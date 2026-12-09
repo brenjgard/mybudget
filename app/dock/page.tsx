@@ -5,7 +5,7 @@ import { lowestDockPoint, saveReconciledChecking } from "../lib/home-cash-outloo
 import { currentDockWeekOffset, pastOccurrenceStates } from "../lib/dock-reconciliation";
 import { DesktopDockWeek, DockWeekInsights } from "../components/DockWeekDetail";
 import { ActionSheet } from "../components/ActionSheet";
-import { mergeDockEvents, weekProjection, occurrenceKey } from "../lib/dock-view";
+import { mergeDockEvents, occurrenceKey } from "../lib/dock-view";
 import { FinancialInput } from "../components/FinancialInput";
 import { forecastHistoryStart } from "../lib/forecast-history";
 
@@ -15,23 +15,21 @@ import { HarborLoading } from "../components/HarborLoading";
 
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { loadSettingsWithSupabaseFallback } from "../lib/budget-settings";
-import { budgetRepo } from "../lib/repositories/budget-repo";
+import { budgetRepo, type ActivityReader } from "../lib/repositories/budget-repo";
+import { attachMonthActivity, buildActivityPlans, cardLogsByForecastMonth, monthKey, monthKeys } from "../lib/activity-forecast";
 import { budgetActions } from "../lib/budget-actions";
-import { buildProjectedAmounts } from "../lib/schedule";
 import type { AppSettings, DockItemState, SpendLogEntry } from "../lib/types";
 import type { Buoy } from "../lib/local-repo";
 import {
   buildCashEvents,
   buildDockForecast,
-  buildDockProjection,
   formatMoney,
   formatShortDate,
   getCalendarWeeksForMonth,
   getCalendarWeeksForRange,
   isoDate,
   monthKeyFor,
-  monthPartsFromKey,
+  parseDateOnly,
   weekIndexForDate,
 } from "../lib/harbor-domain";
 import type { HarborCashEvent, HarborWeekForecast } from "../lib/harbor-domain";
@@ -64,19 +62,6 @@ function eventImpact(event: HarborCashEvent) {
   return event.kind === "income" ? event.amount : -event.amount;
 }
 
-function monthKeysForRange(start: Date, end: Date) {
-  const keys: string[] = [];
-  const current = new Date(start.getFullYear(), start.getMonth(), 1);
-  const final = new Date(end.getFullYear(), end.getMonth(), 1);
-
-  while (current <= final) {
-    keys.push(monthKeyFor(current.getFullYear(), current.getMonth()));
-    current.setMonth(current.getMonth() + 1);
-  }
-
-  return keys;
-}
-
 export default function DockPage() {
   const router = useRouter();
   const now = useMemo(() => startOfDate(new Date()), []);
@@ -96,9 +81,10 @@ export default function DockPage() {
   const [reconcileError, setReconcileError] = useState<string | null>(null);
   const [checkingUpdatedAt, setCheckingUpdatedAt] = useState<string | undefined>();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [loadingTimeline, setLoadingTimeline] = useState(false);
-  const [timelineLoaded, setTimelineLoaded] = useState(false);
+  const [loadActivity, setLoadActivity] = useState<ActivityReader | null>(null);
+  const [loadedMonths, setLoadedMonths] = useState<string[]>([]);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const [timelineAttempt, setTimelineAttempt] = useState(0);
   const [horizonWeeks, setHorizonWeeks] = useState(8);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>({});
   const [savingEventIds, setSavingEventIds] = useState<Record<string, boolean>>({});
@@ -115,43 +101,44 @@ export default function DockPage() {
   const [eventDraft, setEventDraft] = useState<CashEventDraft>({ type: "payment", label: "", amount: "", date: todayISODate() });
   const checkingInputRef = useRef<HTMLInputElement>(null);
 
-  const anchorDate = useMemo(() => {
-    if (!checkingUpdatedAt) return now;
-    const parsed = new Date(checkingUpdatedAt);
-    return Number.isNaN(parsed.getTime()) ? now : startOfDate(parsed);
-  }, [checkingUpdatedAt, now]);
+  const anchorDate = useMemo(() => parseDateOnly(checkingUpdatedAt) ?? now, [checkingUpdatedAt, now]);
   const currentOffset = currentDockWeekOffset(anchorDate, now);
   const visibleOffset = Math.max(0, currentOffset + weekOffset);
   const weeks = useMemo(() => getCalendarWeeksForRange(anchorDate, horizonWeeks + visibleOffset), [anchorDate, horizonWeeks, visibleOffset]);
-  const lookbackDate = useMemo(() => {
-    return forecastHistoryStart(anchorDate, settings ?? { creditCards: [] }, historyFloor);
-  }, [anchorDate, historyFloor, settings]);
-  const rangeEnd = weeks.at(-1)?.end ?? addDays(anchorDate, 55);
-  const monthKeys = useMemo(() => monthKeysForRange(lookbackDate, rangeEnd), [lookbackDate, rangeEnd]);
+  const lookbackDate = useMemo(() => forecastHistoryStart(anchorDate, settings ?? { creditCards: [] }, historyFloor), [anchorDate, historyFloor, settings]);
+  const rangeEnd = weeks[weeks.length - 1].end;
+  const firstMonth = monthKey(lookbackDate);
+  const lastMonth = monthKey(rangeEnd);
+  const forecastMonths = useMemo(() => monthKeys(firstMonth, lastMonth), [firstMonth, lastMonth]);
+  const loadedMonthSet = useMemo(() => new Set(loadedMonths), [loadedMonths]);
+  const timelineLoaded = Boolean(loadActivity && forecastMonths.every(key => loadedMonthSet.has(key)));
+  const loadingTimeline = !timelineLoaded && !timelineError;
   const startingChecking = Number(checkingBalance || 0);
+  const preloadThrough = monthKey(addDays(rangeEnd, (12 - horizonWeeks) * 7));
+  const writesPending = savingChecking || reconciling || savingCashEvent || savingSpend || Object.values(savingEventIds).some(Boolean);
 
+  const plans = useMemo(() => settings && timelineLoaded
+    ? buildActivityPlans(settings, forecastMonths, amountsByMonth) : [], [amountsByMonth, forecastMonths, settings, timelineLoaded]);
+  const records = useMemo(() => attachMonthActivity(plans, spendLogs, dockStates), [dockStates, plans, spendLogs]);
+  const forecastStates = useMemo(() => records.flatMap(record => record.dockStates), [records]);
   const cashEvents = useMemo(() => {
-    if (!settings) return [];
-    const builtEvents = monthKeys.flatMap((monthKey) => {
-      const { year, month } = monthPartsFromKey(monthKey);
-      const sourceWeeks = getCalendarWeeksForMonth(year, month);
-      const monthSpendLogs = spendLogs.filter((entry) => entry.monthKey === monthKey);
-      const monthDockStates = dockStates.filter((state) => state.monthKey === monthKey);
-      return buildCashEvents({
-        settings,
-        weeks: sourceWeeks,
-        month,
-        monthKey,
-        amounts: amountsByMonth[monthKey] ?? {},
-        spendLogs: monthSpendLogs,
-        cardSpendLogs: spendLogs,
-        dockStates: monthDockStates,
-        cardPaymentStates: dockStates,
-        buoys,
-      });
-    });
-    return mergeDockEvents(builtEvents, dockStates);
-  }, [amountsByMonth, buoys, dockStates, monthKeys, settings, spendLogs]);
+    if (!settings || !records.length) return [];
+    const cardSpend = cardLogsByForecastMonth(records.flatMap(record => record.spendLogs));
+    const paymentStates = forecastStates.filter(state => state.itemKind === "credit_card_payment");
+    return mergeDockEvents(records.flatMap(record => buildCashEvents({
+      ...record, settings, buoys, cardSpendLogs: cardSpend.get(record.monthKey) ?? [], cardPaymentStates: paymentStates,
+    })), forecastStates);
+  }, [buoys, forecastStates, records, settings]);
+
+  const occurrenceCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const event of cashEvents) {
+      const key = occurrenceKey(event);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [cashEvents]);
+  const skippableOccurrences = useMemo(() => pastOccurrenceStates(cashEvents, anchorDate, true), [anchorDate, cashEvents]);
 
   const eventSaving = savingChecking || reconciling ? Object.fromEntries(cashEvents.map((event) => [event.id, true])) : savingEventIds;
 
@@ -159,29 +146,24 @@ export default function DockPage() {
   const overdueCashEvents = useMemo(() => cashEvents.filter((event) => event.date < anchorDate && event.status !== "done"), [anchorDate, cashEvents]);
   const historyEvents = useMemo(() => [
     ...cashEvents.filter((event) => event.status === "done"),
-    ...dockStates.filter((state) => state.status === "skipped" && state.pendingUntil).map((state): HarborCashEvent => ({
+    ...forecastStates.filter((state) => state.status === "skipped" && state.pendingUntil).map((state): HarborCashEvent => ({
       id: `skipped:${state.itemId}:${state.monthKey}:${state.weekIndex}`, date: new Date(`${state.pendingUntil}T00:00:00`),
       label: state.note || settings?.lineItems.find((item) => item.id === state.itemId)?.name || "Skipped occurrence",
       amount: Number(state.plannedAmount ?? 0), kind: state.itemKind === "wave" ? "income" : state.itemKind === "credit_card_payment" ? "cardPayment" : "checkingPayment",
       status: "done", sourceMonthKey: state.monthKey, itemId: state.itemId, itemKind: state.itemKind, weekIndex: state.weekIndex, state,
     })),
-  ].sort((a, b) => b.date.getTime() - a.date.getTime()), [cashEvents, dockStates, settings]);
+  ].sort((a, b) => b.date.getTime() - a.date.getTime()), [cashEvents, forecastStates, settings]);
   const forecast = useMemo(() => buildDockForecast(activeCashEvents, startingChecking, weeks), [activeCashEvents, startingChecking, weeks]);
   const visibleForecast = forecast.slice(visibleOffset, visibleOffset + horizonWeeks);
   const selected = visibleForecast.find((week) => isoDate(week.week.start) === selectedWeek) ?? visibleForecast[0];
-  const projectionEndDate = rangeEnd;
-  const projectionPoints = useMemo(() => buildDockProjection(activeCashEvents, startingChecking, anchorDate, projectionEndDate), [activeCashEvents, anchorDate, projectionEndDate, startingChecking]);
-  const projectedPoint = projectionPoints.at(-1) ?? { date: projectionEndDate, balance: startingChecking };
+  const projectedBalance = forecast.at(-1)?.ending ?? startingChecking;
   const lowestPoint = lowestDockPoint(visibleForecast, startingChecking, anchorDate);
 
   useEffect(() => {
     let cancelled = false;
     async function loadInitial() {
-      const [savedSettings, savedAnchor, oldestMonth] = await Promise.all([
-        loadSettingsWithSupabaseFallback(),
-        budgetRepo.getCheckingAnchor(),
-        budgetRepo.getEarliestUnresolvedDockMonth(),
-      ]);
+      const { settings: savedSettings, checking: savedAnchor, oldest, buoys: savedBuoys, loadActivity } =
+        await budgetRepo.loadBudgetContext({ forecast: true });
       if (cancelled) return;
       if (!savedSettings) {
         router.push("/setup");
@@ -190,8 +172,9 @@ export default function DockPage() {
       setSettings(savedSettings);
       setCheckingBalance(String(savedAnchor.balance ?? savedSettings.checkingBalance ?? 0));
       setCheckingUpdatedAt(savedAnchor.updatedAt);
-      setHistoryFloor(oldestMonth);
-      setLoaded(true);
+      setHistoryFloor(oldest);
+      setBuoys(savedBuoys);
+      setLoadActivity(() => loadActivity);
     }
     void loadInitial().catch((error) => { if (!cancelled) setActionError(error instanceof Error ? error.message : "Dock could not be loaded. Please retry."); });
     return () => {
@@ -200,46 +183,29 @@ export default function DockPage() {
   }, [router]);
 
   useEffect(() => {
-    if (!settings) return;
-    const activeSettings = settings;
+    if (!loadActivity || timelineLoaded) return;
     let cancelled = false;
-    async function loadTimeline() {
-      setLoadingTimeline(true);
-      setTimelineLoaded(false);
+    const missing = monthKeys(firstMonth, preloadThrough).filter(key => !loadedMonthSet.has(key));
+    const requested = monthKeys(missing[0], missing[missing.length - 1]);
+    const missingSet = new Set(missing);
+
+    async function loadTimeline(read: ActivityReader) {
+      setTimelineError(null);
       try {
-        const monthResults = await Promise.all(monthKeys.map(async (monthKey) => {
-          const { year, month } = monthPartsFromKey(monthKey);
-          const sourceWeeks = getCalendarWeeksForMonth(year, month);
-          const [savedAmounts, savedSpendLogs, savedDockStates] = await Promise.all([
-            budgetRepo.getMonthlyAmounts(monthKey),
-            budgetRepo.getSpendLogs(monthKey),
-            budgetRepo.getDockItemStates(monthKey),
-          ]);
-          return {
-            monthKey,
-            amounts: buildProjectedAmounts(activeSettings, sourceWeeks, month, savedAmounts),
-            spendLogs: savedSpendLogs,
-            dockStates: savedDockStates,
-          };
-        }));
-        const savedBuoys = await budgetRepo.getBuoys();
+        const { amounts, logs, states } = await read(requested);
         if (cancelled) return;
-        setAmountsByMonth(Object.fromEntries(monthResults.map((result) => [result.monthKey, result.amounts])));
-        setSpendLogs(monthResults.flatMap((result) => result.spendLogs));
-        setDockStates(monthResults.flatMap((result) => result.dockStates));
-        setBuoys(savedBuoys);
-        setTimelineLoaded(true);
+        setAmountsByMonth(current => ({ ...current, ...Object.fromEntries(missing.map(key => [key, amounts[key] ?? {}])) }));
+        setSpendLogs(current => [...current.filter(row => !missingSet.has(row.monthKey)), ...logs.filter(row => missingSet.has(row.monthKey))]);
+        setDockStates(current => [...current.filter(row => !missingSet.has(row.monthKey)), ...states.filter(row => missingSet.has(row.monthKey))]);
+        setLoadedMonths(current => [...current, ...missing]);
       } catch (error) {
-        setActionError(error instanceof Error ? error.message : "The forecast could not be loaded.");
-      } finally {
-        if (!cancelled) setLoadingTimeline(false);
+        if (!cancelled) setTimelineError(error instanceof Error ? error.message : "The forecast could not be loaded.");
       }
     }
-    void loadTimeline();
-    return () => {
-      cancelled = true;
-    };
-  }, [monthKeys, settings]);
+
+    void loadTimeline(loadActivity);
+    return () => { cancelled = true; };
+  }, [firstMonth, loadActivity, loadedMonthSet, preloadThrough, timelineAttempt, timelineLoaded]);
 
   useEffect(() => {
     if (timelineLoaded && window.location.hash === "#past-occurrence-review") {
@@ -258,7 +224,7 @@ export default function DockPage() {
 
   async function saveCheckingBalance() {
     const parsed = Number(checkingDraft);
-    if (!checkingDraft.trim() || !Number.isFinite(parsed) || !timelineLoaded || reconciling || savingChecking) return;
+    if (!checkingDraft.trim() || !Number.isFinite(parsed) || !timelineLoaded || writesPending) return;
     setSavingChecking(true); setActionError(null);
     try {
       const { saved, past } = await saveReconciledChecking(parsed, cashEvents, saveDockState);
@@ -273,7 +239,7 @@ export default function DockPage() {
 
   async function skipPastOccurrences() {
     setReconciling(true); setReconcileError(null);
-    const states = pastOccurrenceStates(cashEvents, anchorDate, true);
+    const states = skippableOccurrences;
     let failures = 0;
     for (const state of states) {
       try { await saveDockState(state); } catch { failures++; }
@@ -297,15 +263,14 @@ export default function DockPage() {
   }
 
   async function addOneTimeEvent() {
-    if (savingChecking || reconciling) return;
+    if (!timelineLoaded || savingChecking || reconciling) return;
     const amount = Number(eventDraft.amount);
     const date = new Date(`${eventDraft.date}T00:00:00`);
     if (!Number.isFinite(amount) || amount <= 0 || !eventDraft.label.trim() || Number.isNaN(date.getTime())) return;
     setSavingCashEvent(true);
     const income = eventDraft.type === "income";
     const sourceMonthKey = monthKeyFor(date.getFullYear(), date.getMonth());
-    const { year, month } = monthPartsFromKey(sourceMonthKey);
-    const sourceWeeks = getCalendarWeeksForMonth(year, month);
+    const sourceWeeks = getCalendarWeeksForMonth(date.getFullYear(), date.getMonth());
     const weekIndex = Math.max(0, weekIndexForDate(sourceWeeks, date));
     try {
       await saveDockState({
@@ -334,7 +299,7 @@ export default function DockPage() {
   }
 
   async function saveDockSpend() {
-    if (savingChecking || reconciling) return;
+    if (!timelineLoaded || savingChecking || reconciling) return;
     if (!spendEvent || !Number.isFinite(Number(spendAmount)) || Number(spendAmount) <= 0 || !spendDate) return;
     setSavingSpend(true); setSpendError(null);
     try {
@@ -356,101 +321,62 @@ export default function DockPage() {
   }
 
   function canEditOccurrence(event: HarborCashEvent) {
-    if (cashEvents.filter((candidate) => occurrenceKey(candidate) === occurrenceKey(event)).length <= 1) return true;
+    if ((occurrenceCounts.get(occurrenceKey(event)) ?? 0) <= 1) return true;
     setActionError("This item has multiple dates in one weekly record. Edit its schedule in Settings; Dock cannot safely change just one of those dates yet.");
     return false;
   }
 
-  async function setEventDone(event: HarborCashEvent, done: boolean) {
-    if (savingChecking || reconciling) return false;
-    if (!canEditOccurrence(event)) return false;
-    const nextState = {
-      ...event.state,
-      monthKey: event.sourceMonthKey,
-      weekIndex: event.weekIndex,
-      itemId: event.itemId,
-      itemKind: event.itemKind,
-      behaviorType: event.kind === "income" ? "income" : event.kind === "cardPayment" ? "credit_card_payment" : "fixed_bill",
+  async function saveEventChange(
+    event: HarborCashEvent,
+    change: Pick<DockItemState, "status" | "actualAmount" | "pendingUntil"> & Partial<Pick<DockItemState, "clearedAt">>,
+  ) {
+    if (!timelineLoaded || savingChecking || reconciling || savingEventIds[event.id] || !canEditOccurrence(event)) return false;
+    setSavingEventIds(current => ({ ...current, [event.id]: true }));
+    setActionError(null);
+    try {
+      await saveDockState({
+        ...event.state,
+        monthKey: event.sourceMonthKey,
+        weekIndex: event.weekIndex,
+        itemId: event.itemId,
+        itemKind: event.itemKind,
+        behaviorType: event.kind === "income" ? "income" : event.kind === "cardPayment" ? "credit_card_payment" : "fixed_bill",
+        plannedAmount: event.state?.plannedAmount ?? event.amount,
+        note: event.label,
+        ...change,
+      });
+      return true;
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "The change could not be saved. Please try again.");
+      return false;
+    } finally {
+      setSavingEventIds(current => ({ ...current, [event.id]: false }));
+    }
+  }
+
+  function setEventDone(event: HarborCashEvent, done: boolean) {
+    return saveEventChange(event, {
       status: done ? "cleared" : "upcoming",
-      plannedAmount: event.state?.plannedAmount ?? event.amount,
       actualAmount: event.amount,
       pendingUntil: isoDate(event.date),
       clearedAt: done ? new Date().toISOString() : undefined,
-      note: event.label,
-    } satisfies DockItemState;
-    setSavingEventIds((current) => ({ ...current, [event.id]: true }));
-    setActionError(null);
-    try {
-      await saveDockState(nextState);
-      return true;
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : "The change could not be saved. Please try again.");
-      return false;
-    } finally {
-      setSavingEventIds((current) => ({ ...current, [event.id]: false }));
-    }
+    });
   }
 
-  async function setEventSkipped(event: HarborCashEvent) {
-    if (savingChecking || reconciling) return false;
-    if (!canEditOccurrence(event)) return false;
-    const nextState = {
-      ...event.state,
-      monthKey: event.sourceMonthKey,
-      weekIndex: event.weekIndex,
-      itemId: event.itemId,
-      itemKind: event.itemKind,
-      behaviorType: event.kind === "income" ? "income" : event.kind === "cardPayment" ? "credit_card_payment" : "fixed_bill",
-      status: "skipped",
-      plannedAmount: event.state?.plannedAmount ?? event.amount,
-      actualAmount: 0,
-      pendingUntil: isoDate(event.date),
-      note: event.label,
-    } satisfies DockItemState;
-    setSavingEventIds((current) => ({ ...current, [event.id]: true }));
-    setActionError(null);
-    try {
-      await saveDockState(nextState);
-      return true;
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : "The change could not be saved. Please try again.");
-      return false;
-    } finally {
-      setSavingEventIds((current) => ({ ...current, [event.id]: false }));
-    }
+  function setEventSkipped(event: HarborCashEvent) {
+    return saveEventChange(event, { status: "skipped", actualAmount: 0, pendingUntil: isoDate(event.date) });
   }
 
   async function updateEventAmount(event: HarborCashEvent, amount: number, date?: string) {
-    if (savingChecking || reconciling) return false;
-    if (!canEditOccurrence(event)) return false;
     if (!Number.isFinite(amount) || amount <= 0 || (date && !/^\d{4}-\d{2}-\d{2}$/.test(date))) return false;
-    const nextState = {
-      ...event.state,
-      monthKey: event.sourceMonthKey,
-      weekIndex: event.weekIndex,
-      itemId: event.itemId,
-      itemKind: event.itemKind,
-      behaviorType: event.kind === "income" ? "income" : event.kind === "cardPayment" ? "credit_card_payment" : "fixed_bill",
+    return saveEventChange(event, {
       status: event.state?.status === "cleared" ? "cleared" : "adjusted",
-      plannedAmount: event.state?.plannedAmount ?? event.amount,
       actualAmount: amount,
       pendingUntil: date ?? isoDate(event.date),
-      note: event.label,
-    } satisfies DockItemState;
-    setSavingEventIds((current) => ({ ...current, [event.id]: true }));
-    setActionError(null);
-    try {
-      await saveDockState(nextState);
-      return true;
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : "The change could not be saved. Please try again.");
-      return false;
-    } finally {
-      setSavingEventIds((current) => ({ ...current, [event.id]: false }));
-    }
+    });
   }
 
-  if (!loaded || !settings) {
+  if (!loadActivity || !settings) {
     return (
       <main className="flex flex-1 items-center justify-center bg-harbor-offwhite text-harbor-navy">
         <div className="rounded-lg border border-harbor-teal-light bg-white px-5 py-4 text-sm shadow-sm">{actionError ? <><p role="alert">{actionError}</p><button onClick={() => window.location.reload()} className="mt-3 min-h-11 rounded-lg border px-4">Retry loading Dock</button></> : <HarborLoading label="Loading Dock" />}</div>
@@ -464,6 +390,7 @@ export default function DockPage() {
     <main className="harbor-page dock-page min-w-0 flex-1 p-3 text-harbor-navy sm:p-4 lg:p-6">
       <div className="mx-auto max-w-[1600px] space-y-4">
         {actionError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-harbor-red">{actionError}</p>}
+        {!timelineLoaded && timelineError && <div role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-harbor-red">{timelineError}<button type="button" onClick={() => setTimelineAttempt(value => value + 1)} className="ml-3 min-h-11 font-semibold underline">Retry forecast</button></div>}
         <header className="py-1 lg:hidden">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div>
@@ -479,10 +406,10 @@ export default function DockPage() {
         <header className="sticky top-0 z-20 hidden flex-wrap items-center justify-between gap-4 bg-harbor-offwhite/95 py-2 backdrop-blur lg:flex xl:flex-nowrap">
           <div><h1 className="text-2xl font-bold">Cash Flow</h1><p className="mt-1 text-sm text-slate-500">{horizonWeeks}-week outlook</p></div>
           <div className="flex items-center gap-2">
-            <button aria-label="Previous weeks" disabled={visibleOffset === 0 || loadingTimeline} onClick={() => setWeekOffset((n) => Math.max(-currentOffset, n - 1))} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&lsaquo;</button>
+            <button aria-label="Previous weeks" disabled={visibleOffset === 0 || loadingTimeline || writesPending} onClick={() => setWeekOffset((n) => Math.max(-currentOffset, n - 1))} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&lsaquo;</button>
             <span className="min-w-32 text-center text-sm font-semibold">{visibleForecast[0] ? formatShortDate(visibleForecast[0].week.start) + ", " + visibleForecast[0].week.start.getFullYear() : "Loading"}</span>
-            <button aria-label="Next weeks" disabled={loadingTimeline} onClick={() => setWeekOffset((n) => n + 1)} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&rsaquo;</button>
-            <select aria-label="Forecast horizon" value={horizonWeeks} onChange={(event) => setHorizonWeeks(Number(event.target.value))} className="ml-2 min-h-11 rounded-lg border bg-white px-3 text-sm">{[4, 8, 12].map((count) => <option key={count} value={count}>{count} weeks</option>)}</select>
+            <button aria-label="Next weeks" disabled={loadingTimeline || writesPending} onClick={() => setWeekOffset((n) => n + 1)} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&rsaquo;</button>
+            <select aria-label="Forecast horizon" disabled={writesPending} value={horizonWeeks} onChange={(event) => setHorizonWeeks(Number(event.target.value))} className="ml-2 min-h-11 rounded-lg border bg-white px-3 text-sm">{[4, 8, 12].map((count) => <option key={count} value={count}>{count} weeks</option>)}</select>
           </div>
           <div className="flex items-center gap-5 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm"><div><p className="text-xs font-semibold">Checking balance</p><p className="text-2xl font-bold tabular-nums">{formatMoney(startingChecking)}</p><p className="text-xs text-slate-500">{checkingUpdatedAt ? `Updated ${new Date(checkingUpdatedAt).toLocaleString()}` : "Opening balance"}</p></div><button onClick={() => { setCheckingDraft(checkingBalance); setShowCheckingForm(true); }} className="rounded-lg border border-teal-100 px-4 py-2 text-sm font-semibold text-teal-700">Edit checking</button></div>
         </header>
@@ -490,7 +417,7 @@ export default function DockPage() {
           <div className="col-span-2 sm:col-span-1"><Metric label="Current Balance" value={startingChecking} detail={checkingUpdatedAt ? `Updated ${new Date(checkingUpdatedAt).toLocaleString()}` : "Opening balance"} /></div>
           {timelineLoaded ? (
             <>
-              <Metric label="Projected End" value={projectedPoint.balance} detail={`Through ${formatShortDate(rangeEnd)}`} tone={projectedPoint.balance < 0 ? "red" : "navy"} />
+              <Metric label="Projected End" value={projectedBalance} detail={`Through ${formatShortDate(rangeEnd)}`} tone={projectedBalance < 0 ? "red" : "navy"} />
               <Metric label="Lowest Point" value={lowestPoint.balance} detail={formatShortDate(lowestPoint.date)} tone={lowestPoint.balance < 0 ? "red" : lowestPoint.balance < 500 ? "warning" : "navy"} />
             </>
           ) : (
@@ -523,7 +450,7 @@ export default function DockPage() {
           <p className="text-sm text-slate-600">They are excluded from the new forecast so past activity is not counted twice. Review what happened, move outstanding payments forward, or skip them. Skipping keeps history and does not change recurring schedules.</p>
           {reconcileError && <p role="alert" className="text-sm text-red-600">{reconcileError}</p>}
           <button disabled={reconciling || !timelineLoaded} onClick={openPastReview} className="bg-teal-50 font-semibold text-teal-700">Manage one by one</button>
-          <button disabled={reconciling || !timelineLoaded || !pastOccurrenceStates(cashEvents, anchorDate, true).length} onClick={() => void skipPastOccurrences()} className="bg-slate-50 font-semibold">{reconciling ? "Skipping..." : `Skip all past occurrences (${pastOccurrenceStates(cashEvents, anchorDate, true).length})`}</button>
+          <button disabled={reconciling || !timelineLoaded || !skippableOccurrences.length} onClick={() => void skipPastOccurrences()} className="bg-slate-50 font-semibold">{reconciling ? "Skipping..." : `Skip all past occurrences (${skippableOccurrences.length})`}</button>
           <button disabled={reconciling} onClick={() => setReconcilePrompt(false)}>Keep unresolved - review later</button>
         </ActionSheet>
         <ActionSheet open={Boolean(spendEvent)} title={`Log Spend: ${spendEvent?.label ?? ""}`} onClose={() => { if (!savingSpend) setSpendEvent(null); }}>
@@ -546,7 +473,7 @@ export default function DockPage() {
               <FinancialInput aria-label="Transaction amount" className="rounded-md border border-slate-200 px-3 py-2 text-sm" type="number" min="0" step="0.01" placeholder="Amount" value={eventDraft.amount} onChange={(event) => setEventDraft((draft) => ({ ...draft, amount: event.target.value }))} />
               <input className="rounded-md border border-slate-200 px-3 py-2 text-sm" aria-label="Transaction date" type="date" value={eventDraft.date} onChange={(event) => setEventDraft((draft) => ({ ...draft, date: event.target.value }))} />
               {actionError && <p role="alert" className="text-sm text-red-600">{actionError}</p>}
-              <button type="button" disabled={savingCashEvent || !eventDraft.label.trim() || !eventDraft.date || Number(eventDraft.amount) <= 0} onClick={() => void addOneTimeEvent()} className="rounded-md bg-harbor-teal px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{savingCashEvent ? "Adding..." : "Add Event"}</button>
+              <button type="button" disabled={!timelineLoaded || savingCashEvent || !eventDraft.label.trim() || !eventDraft.date || Number(eventDraft.amount) <= 0} onClick={() => void addOneTimeEvent()} className="rounded-md bg-harbor-teal px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{savingCashEvent ? "Adding..." : "Add Event"}</button>
             </div>
           </section>
         </ActionSheet>
@@ -557,11 +484,11 @@ export default function DockPage() {
           {loadingTimeline && <HarborLoading compact label="Updating forecast" />}
           <div className="flex flex-wrap items-center justify-between gap-2 lg:hidden">
             <div className="flex items-center gap-2">
-              <button aria-label="Previous weeks" disabled={visibleOffset === 0} onClick={() => setWeekOffset((n) => Math.max(-currentOffset, n - 1))} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&lsaquo;</button>
+              <button aria-label="Previous weeks" disabled={visibleOffset === 0 || writesPending} onClick={() => setWeekOffset((n) => Math.max(-currentOffset, n - 1))} className="min-h-11 rounded-lg border bg-white px-4 disabled:opacity-30">&lsaquo;</button>
               <span className="text-sm font-semibold">{visibleForecast[0]?.week.label ?? "Weeks"}</span>
-              <button aria-label="Next weeks" onClick={() => setWeekOffset((n) => n + 1)} className="min-h-11 rounded-lg border bg-white px-4">&rsaquo;</button>
+              <button aria-label="Next weeks" disabled={writesPending} onClick={() => setWeekOffset((n) => n + 1)} className="min-h-11 rounded-lg border bg-white px-4">&rsaquo;</button>
             </div>
-            <select aria-label="Forecast horizon" value={horizonWeeks} onChange={(event) => setHorizonWeeks(Number(event.target.value))} className="min-h-11 rounded-lg border bg-white px-3 text-sm">{[4, 8, 12].map((count) => <option key={count} value={count}>{count} weeks</option>)}</select>
+            <select aria-label="Forecast horizon" disabled={writesPending} value={horizonWeeks} onChange={(event) => setHorizonWeeks(Number(event.target.value))} className="min-h-11 rounded-lg border bg-white px-3 text-sm">{[4, 8, 12].map((count) => <option key={count} value={count}>{count} weeks</option>)}</select>
           </div>
           {timelineLoaded && <>
             <div className="hidden gap-2 overflow-x-auto pb-2 lg:flex" aria-label="Forecast weeks">
@@ -690,7 +617,7 @@ function TimelineWeek({ staticHeader = false, onAdd, week, isCurrent, isExpanded
 }
 
 function DayEventGroups({ week, onSetDone, onSkip, onUpdateAmount, savingEventIds }: { week: HarborWeekForecast; onSetDone: (event: HarborCashEvent, done: boolean) => void | Promise<boolean>; onSkip: (event: HarborCashEvent) => void | Promise<boolean>; onUpdateAmount: (event: HarborCashEvent, amount: number, date?: string) => Promise<boolean>; savingEventIds: Record<string, boolean> }) {
-  const balances = Object.fromEntries(weekProjection(week).filter((point) => point.event).map((point) => [point.event!.id, point.balance]));
+  const balances = Object.fromEntries(week.points.filter((point) => point.event).map((point) => [point.event!.id, point.balance]));
   const days = week.days.length > 0
     ? week.days
     : [{ date: week.week.start, events: week.events, ending: week.ending }];

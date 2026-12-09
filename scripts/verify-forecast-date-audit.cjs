@@ -8,22 +8,29 @@ require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, filename);
 const fetched = [];
+let homeSettings;
 const repo = {
-  getCheckingAnchor: async () => ({ balance: 5000, updatedAt: '2026-10-25T12:00:00Z' }),
-  getEarliestUnresolvedDockMonth: async () => null,
-  getMonthlyAmounts: async key => { fetched.push(key); return {}; },
-  getSpendLogs: async () => [], getDockItemStates: async () => [], getBuoys: async () => [],
+  async loadHomeContext() {
+    return {
+      settings: homeSettings, setup: null, oldest: null, buoys: [],
+      checking: { balance: 5000, updatedAt: '2026-10-25T12:00:00Z' },
+      async loadActivity(keys) {
+        fetched.push(keys);
+        return { amounts: {}, logs: [], states: [] };
+      },
+    };
+  },
 };
 const originalLoad = Module._load;
 Module._load = function(name, parent, main) {
   if (name === './repositories/budget-repo') return { budgetRepo: repo };
   return originalLoad.call(this, name, parent, main);
 };
-const { loadHomeCashOutlook } = require('../app/lib/home-cash-outlook.ts');
+const { loadHomeDashboard } = require('../app/lib/home-dashboard.ts');
 const { calendarDay } = require('../app/lib/calendar-date.ts');
 const { expectedCardBalance } = require('../app/lib/card-payments.ts');
 const { buildCashEvents, buildDockForecast, getCalendarWeeksForMonth, getCalendarWeeksForRange,
-  weekIndexForDate, budgetedForItemWeek, isoDate, parseDateOnly, cardCycleForDate } = require('../app/lib/harbor-domain.ts');
+  weekIndexForDate, budgetedForItemWeek, isoDate, parseDateOnly, cardCycleForDate, getWeekWrap, weekWrapItemId } = require('../app/lib/harbor-domain.ts');
 const { buildProjectedAmounts } = require('../app/lib/schedule.ts');
 const { mergeDockEvents } = require('../app/lib/dock-view.ts');
 const card = { id: 'card', label: 'Card', currentBalance: 2500, currentBalanceUpdatedAt: '2026-09-30T12:00:00Z', statementClosingDay: 30, paymentDueDay: 28 };
@@ -39,13 +46,17 @@ let checks = 0;
 const test = async (name, fn) => { await fn(); checks++; console.log('PASS ' + name); };
 (async () => {
   await test('Older card source month is loaded; refund cannot reintroduce previously omitted debt', async () => {
-    const old = await loadHomeCashOutlook(config, new Date(2026, 9, 25));
-    assert.ok(fetched.includes('2026-09'));
+    homeSettings = config;
+    const old = (await loadHomeDashboard(new Date(2026, 9, 25))).checking;
+    assert.equal(fetched.length, 1);
+    assert.ok(fetched[0].includes('2026-09'));
+    assert.equal(fetched[0].length, new Set(fetched[0]).size);
     assert.equal(old.lowest.balance, 2500);
-    const later = await loadHomeCashOutlook(config, new Date(2026, 9, 27));
+    const later = (await loadHomeDashboard(new Date(2026, 9, 27))).checking;
     assert.equal(later.lowest.balance, old.lowest.balance);
     assert.deepEqual(later.forecast, old.forecast);
-    const fresh = await loadHomeCashOutlook({ ...config, creditCards: [{ ...card, currentBalance: 1400, currentBalanceUpdatedAt: '2026-10-27T12:00:00Z' }] }, new Date(2026, 9, 27));
+    homeSettings = { ...config, creditCards: [{ ...card, currentBalance: 1400, currentBalanceUpdatedAt: '2026-10-27T12:00:00Z' }] };
+    const fresh = (await loadHomeDashboard(new Date(2026, 9, 27))).checking;
     assert.equal(fresh.lowest.balance, 3600);
     assert.ok(fresh.lowest.balance >= old.lowest.balance);
   });
@@ -63,6 +74,47 @@ const test = async (name, fn) => { await fn(); checks++; console.log('PASS ' + n
     const events = build({ ...config, creditCards: [snapshot] }, 9, {}, logs);
     assert.equal(events.reduce((sum, e) => sum + e.amount, 0), 1000);
     assert.equal(expectedCardBalance(snapshot, logs, []), 1000);
+  });
+  await test('Card check-in covers earlier and same-day Budget items, including saved date overrides', () => {
+    const snapshot = { ...card, currentBalance: 1000, currentBalanceUpdatedAt: '2026-10-27T12:00:00Z' };
+    const scheduled = (id, day) => ({ ...item, id, recurrence: { type: 'monthly', daysOfMonth: [day] } });
+    const settings = { ...config, creditCards: [snapshot],
+      lineItems: [scheduled('earlier', 26), scheduled('today', 27), scheduled('later', 28),
+        scheduled('movedEarlier', 29), scheduled('movedLater', 26)] };
+    const states = [
+      { itemId: 'movedEarlier', weekIndex: 4, status: 'adjusted', pendingUntil: '2026-10-27', actualAmount: 80 },
+      { itemId: 'movedLater', weekIndex: 4, status: 'pending', pendingUntil: '2026-10-29', actualAmount: 90 },
+    ];
+    const logs = [
+      { id: 'earlier', rippleId: 'other', weekIndex: 4, monthKey: '2026-10', paymentMethod: 'card', amount: 40, date: '2026-10-26' },
+      { id: 'today', rippleId: 'other', weekIndex: 4, monthKey: '2026-10', paymentMethod: 'card', amount: 50, date: '2026-10-27' },
+      { id: 'later', rippleId: 'later', weekIndex: 4, monthKey: '2026-10', paymentMethod: 'card', amount: 60, date: '2026-10-28' },
+    ];
+    const events = build(settings, 9, {}, logs, states);
+    assert.deepEqual(events.map(e => [isoDate(e.date), e.amount]), [['2026-11-28', 1390]]);
+  });
+  await test('Wrapping closes the unused allowance and keeps recorded purchases and scheduled bills', () => {
+    const snapshot = { ...card, currentBalance: 1000, currentBalanceUpdatedAt: '2026-10-27T12:00:00Z' };
+    const settings = { ...config, creditCards: [snapshot], lineItems: [
+      { ...item, id: 'allowance', planType: 'weekly_allowance' }, item,
+    ] };
+    const logs = [
+      { id: 'same-day', rippleId: 'allowance', weekIndex: 4, monthKey: '2026-10', paymentMethod: 'card', amount: 200, date: '2026-10-27' },
+      { id: 'later', rippleId: 'allowance', weekIndex: 4, monthKey: '2026-10', paymentMethod: 'card', amount: 40, date: '2026-10-28' },
+    ];
+    const wrap = { itemId: weekWrapItemId('2026-10', 4), weekIndex: 4, monthKey: '2026-10', status: 'upcoming',
+      plannedAmount: 60, actualAmount: 60, pendingUntil: '2026-11-01', note: 'Save under-budget money' };
+    const states = [wrap];
+    assert.equal(getWeekWrap(states, 3), undefined);
+    assert.equal(getWeekWrap(states, 4), wrap);
+    const events = build(settings, 9, {}, logs, states);
+    assert.deepEqual(events.map(e => [e.kind, isoDate(e.date), e.amount]), [
+      ['checkingPayment', '2026-11-01', 60], ['cardPayment', '2026-11-28', 1340],
+    ]);
+    for (const note of ['Left in checking', 'Overspend acknowledged']) {
+      const marker = { ...wrap, pendingUntil: undefined, status: 'cleared', note, plannedAmount: 0, actualAmount: 0 };
+      assert.deepEqual(build(settings, 9, {}, logs, [marker]).map(e => [e.kind, e.amount]), [['cardPayment', 1340]]);
+    }
   });
   await test('Snapshot timestamp after UTC midnight stays on the local day and statement cycle', () => {
     const timestamp = '2026-10-28T01:00:00Z';

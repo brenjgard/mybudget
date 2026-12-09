@@ -1,13 +1,9 @@
 "use client";
 
-import { createClient } from "../supabase/client";
+import { createClient, getVerifiedUser } from "../supabase/client";
 import type { CCCharge } from "../local-repo";
 import type { Buoy } from "../local-repo";
 import type { ActualTransaction, AppSettings, BudgetItem, CashFlowEvent, CreditCardPayment, DockItemKind, DockItemState, DockItemStatus, FrequencyType, ItemBehavior, LineItem, PaymentAccountType, PaymentMethod, PreferredPaymentTiming, Recurrence, RipplePlanType, RippleType, SpendLogEntry } from "../types";
-
-type User = {
-  id: string;
-};
 
 type BudgetSettingsRow = {
   checking_balance: number | string | null;
@@ -84,6 +80,9 @@ type CCChargeRow = {
   week_label: string;
   date_moved: string;
 };
+
+const SPEND_LOG_COLUMNS = "id, user_id, month_key, week_index, ripple_id, payment_account_id, amount, spend_date, note, created_at, updated_at";
+const DOCK_STATE_COLUMNS = "id, user_id, month_key, week_index, item_id, item_kind, behavior_type, status, status_updated_at, planned_amount, actual_amount, pending_until, cleared_at, note, created_at, updated_at";
 
 type SpendLogRow = {
   id: string;
@@ -262,16 +261,7 @@ function toLastAutoSaveDate(monthKey: string | undefined): string | null {
   return monthKey.length === 7 ? `${monthKey}-01` : monthKey.slice(0, 10);
 }
 
-async function getUser(): Promise<User | null> {
-  const supabase = createClient();
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser();
-
-  if (error) throw error;
-  return user ? { id: user.id } : null;
-}
+const getUser = getVerifiedUser;
 
 function buildSettingsFromSupabase({
   budgetSettings,
@@ -468,12 +458,12 @@ function fromCashFlowEventRowWithAccountKeys(
   };
 }
 
-async function loadSettingsForUser(userId: string): Promise<AppSettings | null> {
+async function loadSettingsData(userId: string) {
   const supabase = createClient();
   const [budgetSettingsResult, paymentAccountsResult, categoriesResult, lineItemsResult] = await Promise.all([
     supabase
       .from("budget_settings")
-      .select("checking_balance")
+      .select("checking_balance, updated_at")
       .eq("user_id", userId)
       .maybeSingle<BudgetSettingsRow>(),
     supabase
@@ -501,12 +491,25 @@ async function loadSettingsForUser(userId: string): Promise<AppSettings | null> 
   if (categoriesResult.error) throw categoriesResult.error;
   if (lineItemsResult.error) throw lineItemsResult.error;
 
-  return buildSettingsFromSupabase({
+  return {
     budgetSettings: budgetSettingsResult.data,
     paymentAccounts: paymentAccountsResult.data ?? [],
     categories: categoriesResult.data ?? [],
     lineItems: lineItemsResult.data ?? [],
-  });
+  };
+}
+
+async function loadSettingsForUser(userId: string) {
+  return buildSettingsFromSupabase(await loadSettingsData(userId));
+}
+
+async function loadActivitySettings(userId: string) {
+  const data = await loadSettingsData(userId);
+  return {
+    settings: buildSettingsFromSupabase(data),
+    checking: checkingAnchorFromRow(data.budgetSettings),
+    accountKeys: new Map(data.paymentAccounts.map(account => [account.id, account.account_key])),
+  };
 }
 
 async function loadSettings(): Promise<AppSettings | null> {
@@ -1239,6 +1242,10 @@ async function getCheckingAnchor(): Promise<{ balance: number | null; updatedAt?
 
   if (error) throw error;
 
+  return checkingAnchorFromRow(data);
+}
+
+function checkingAnchorFromRow(data: BudgetSettingsRow | null) {
   const balance = data?.checking_balance === null || data?.checking_balance === undefined
     ? null
     : Number(data.checking_balance);
@@ -1443,7 +1450,7 @@ async function getSpendLogs(monthKey: string): Promise<SpendLogEntry[]> {
     getPaymentAccounts(user.id),
     supabase
       .from("spend_logs")
-      .select("id, user_id, month_key, week_index, ripple_id, payment_account_id, amount, spend_date, note, created_at, updated_at")
+      .select(SPEND_LOG_COLUMNS)
       .eq("user_id", user.id)
       .eq("month_key", monthKey)
       .order("spend_date", { ascending: false })
@@ -1459,9 +1466,12 @@ async function getSpendLogs(monthKey: string): Promise<SpendLogEntry[]> {
 
 async function getEarliestUnresolvedDockMonth(): Promise<string | null> {
   const user = await getUser();
-  if (!user) return null;
+  return user ? getEarliestUnresolvedDockMonthForUser(user.id) : null;
+}
+
+async function getEarliestUnresolvedDockMonthForUser(userId: string): Promise<string | null> {
   const { data, error } = await createClient().from("dock_item_states").select("month_key")
-    .eq("user_id", user.id).in("status", ["upcoming", "pending", "adjusted"])
+    .eq("user_id", userId).in("status", ["upcoming", "pending", "adjusted"])
     .order("month_key", { ascending: true }).limit(1);
   if (error) throw error;
   return data?.[0]?.month_key ?? null;
@@ -1474,7 +1484,7 @@ async function getDockItemStates(monthKey: string): Promise<DockItemState[]> {
   const supabase = createClient();
   const { data, error } = await supabase
     .from("dock_item_states")
-    .select("id, user_id, month_key, week_index, item_id, item_kind, behavior_type, status, status_updated_at, planned_amount, actual_amount, pending_until, cleared_at, note, created_at, updated_at")
+    .select(DOCK_STATE_COLUMNS)
     .eq("user_id", user.id)
     .eq("month_key", monthKey)
     .returns<DockItemStateRow[]>();
@@ -1512,7 +1522,7 @@ async function saveDockItemState(state: DockItemState): Promise<DockItemState> {
       },
       { onConflict: "user_id,month_key,week_index,item_id,item_kind" },
     )
-    .select("id, user_id, month_key, week_index, item_id, item_kind, behavior_type, status, status_updated_at, planned_amount, actual_amount, pending_until, cleared_at, note, created_at, updated_at")
+    .select(DOCK_STATE_COLUMNS)
     .single<DockItemStateRow>();
 
   if (error) throw error;
@@ -1571,7 +1581,7 @@ async function saveSpendLog(entry: SpendLogEntry): Promise<SpendLogEntry> {
       },
       { onConflict: "id" },
     )
-    .select("id, user_id, month_key, week_index, ripple_id, payment_account_id, amount, spend_date, note, created_at, updated_at")
+    .select(SPEND_LOG_COLUMNS)
     .single<SpendLogRow>();
 
   if (error) throw error;
@@ -1634,12 +1644,15 @@ async function addCCCharges(charges: CCCharge[]) {
 async function getBuoys(): Promise<Buoy[]> {
   const user = await getUser();
   if (!user) return [];
+  return getBuoysForUser(user.id);
+}
 
+async function getBuoysForUser(userId: string) {
   const supabase = createClient();
   const { data, error } = await supabase
     .from("buoys")
     .select("id, name, current, goal, auto_save, auto_save_day, last_auto_save")
-    .eq("user_id", user.id)
+    .eq("user_id", userId)
     .order("created_at", { ascending: true })
     .returns<BuoyRow[]>();
 
@@ -1742,7 +1755,46 @@ async function saveCardBalance(cardId: string, balance: number) {
   return { balance: Number(data.current_balance), updatedAt: String(data.current_balance_updated_at) };
 }
 
+const ACTIVITY_PAGE_SIZE = 500;
+
+async function readAll<T>(read: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>) {
+  const rows: T[] = [];
+  for (let from = 0; ; from += ACTIVITY_PAGE_SIZE) {
+    const { data, error } = await read(from, from + ACTIVITY_PAGE_SIZE - 1);
+    if (error) throw error;
+    rows.push(...(data ?? []));
+    if (!data || data.length < ACTIVITY_PAGE_SIZE) return rows;
+  }
+}
+
+async function loadActivityRange(userId: string, accountKeys: Map<string, string>, firstMonth: string, lastMonth: string) {
+  const supabase = createClient();
+  const [amounts, logs, states] = await Promise.all([
+    readAll((from, to) => supabase.from("monthly_amounts").select("month_key, line_item_id, week_index, amount")
+      .eq("user_id", userId).gte("month_key", firstMonth).lte("month_key", lastMonth)
+      .order("month_key").order("line_item_id").order("week_index").range(from, to)
+      .returns<(MonthlyAmountRow & { month_key: string })[]>()),
+    readAll((from, to) => supabase.from("spend_logs").select(SPEND_LOG_COLUMNS)
+      .eq("user_id", userId).gte("month_key", firstMonth).lte("month_key", lastMonth)
+      .order("spend_date", { ascending: false }).order("created_at", { ascending: false }).order("id").range(from, to)
+      .returns<SpendLogRow[]>()),
+    readAll((from, to) => supabase.from("dock_item_states").select(DOCK_STATE_COLUMNS)
+      .eq("user_id", userId).gte("month_key", firstMonth).lte("month_key", lastMonth)
+      .order("id").range(from, to).returns<DockItemStateRow[]>()),
+  ]);
+  const months: Record<string, Record<string, Record<number, number>>> = {};
+  for (const row of amounts) {
+    const month = months[row.month_key] ??= {};
+    (month[row.line_item_id] ??= {})[row.week_index] = Number(row.amount);
+  }
+  return { amounts: months, logs: logs.map(row => fromSpendLogRow(row, accountKeys)), states: states.map(fromDockItemStateRow) };
+}
+
 export const supabaseBudgetRepo = {
+  loadActivitySettings,
+  loadActivityRange,
+  getEarliestUnresolvedDockMonthForUser,
+  getBuoysForUser,
   getUser,
   loadSettings,
   saveSettings,

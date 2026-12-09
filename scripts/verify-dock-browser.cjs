@@ -1,14 +1,14 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Production-browser regression harness uses Node built-ins and isolated fixtures. */
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),os=require('node:os'),{spawn}=require('node:child_process'),assert=require('node:assert/strict');
-const root=process.cwd(),work=fs.mkdtempSync(path.join(os.tmpdir(),'harbor-dock-')),port=9335,webport=4335;
-const publicUrl=fs.readFileSync('.env.local','utf8').match(/^NEXT_PUBLIC_SUPABASE_URL\s*=\s*["']?([^\r\n"']+)/m)[1];
+const root=process.cwd(),buildDir=path.resolve(process.env.HARBOR_TEST_BUILD_DIR || '.next'),work=fs.mkdtempSync(path.join(os.tmpdir(),'harbor-dock-')),port=9335,webport=4335;
+const publicUrl=process.env.NEXT_PUBLIC_SUPABASE_URL || fs.readFileSync('.env.local','utf8').match(/^NEXT_PUBLIC_SUPABASE_URL\s*=\s*["']?([^\r\n"']+)/m)[1];
 const host=new URL(publicUrl).host;
 const uid='00000000-0000-4000-8000-000000000099';
 const exp=Math.floor(Date.now()/1000)+7200;
 const token=Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url')+'.'+Buffer.from(JSON.stringify({sub:uid,exp,role:'authenticated'})).toString('base64url')+'.test';
 const session={access_token:token,refresh_token:'test-refresh',expires_at:exp,expires_in:7200,token_type:'bearer',user:{id:uid,email:'fixture@example.test',aud:'authenticated',role:'authenticated'}};
 const cookie=`sb-${host.split('.')[0]}-auth-token=base64-${Buffer.from(JSON.stringify(session)).toString('base64url')};path=/`;
-const server=http.createServer((req,res)=>{const url=new URL(req.url,'http://localhost');const file=url.pathname.startsWith('/_next/static/')?path.join(root,'.next/static',url.pathname.slice(14)):['/dock','/budget','/settings','/home','/fleet'].includes(url.pathname)?path.join(root,'.next/server/app',url.pathname.slice(1)+(url.searchParams.has('_rsc')?'.rsc':'.html')):path.join(root,'public',url.pathname);try{const body=fs.readFileSync(file);res.setHeader('Content-Type',({'.rsc':'text/x-component','.html':'text/html','.js':'application/javascript','.css':'text/css','.png':'image/png','.svg':'image/svg+xml','.woff2':'font/woff2'})[path.extname(file)]||'application/octet-stream');res.end(body);}catch{res.statusCode=404;res.end();}});
+const server=http.createServer((req,res)=>{const url=new URL(req.url,'http://localhost');const file=url.pathname.startsWith('/_next/static/')?path.join(buildDir,'static',url.pathname.slice(14)):['/dock','/budget','/settings','/home','/fleet'].includes(url.pathname)?path.join(buildDir,'server/app',url.pathname.slice(1)+(url.searchParams.has('_rsc')?'.rsc':'.html')):path.join(root,'public',url.pathname);try{const body=fs.readFileSync(file);res.setHeader('Content-Type',({'.rsc':'text/x-component','.html':'text/html','.js':'application/javascript','.css':'text/css','.png':'image/png','.svg':'image/svg+xml','.woff2':'font/woff2'})[path.extname(file)]||'application/octet-stream');res.end(body);}catch{res.statusCode=404;res.end();}});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 let chrome,ws;
 (async()=>{await new Promise(r=>server.listen(webport,'127.0.0.1',r));chrome=spawn(process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',['--headless=new','--disable-gpu','--no-first-run',`--remote-debugging-port=${port}`,`--user-data-dir=${path.join(work,'profile')}`,'about:blank'],{windowsHide:true,stdio:'ignore'});
@@ -24,6 +24,26 @@ const originalFetch=window.fetch.bind(window);
 window.fetch=async(input,options={})=>{
  const url=new URL(typeof input==='string'?input:input.url,location.origin);if(url.host!==${JSON.stringify(host)})return originalFetch(input,options);
  let data=[];const method=options.method||'GET';const table=url.pathname.split('/').pop();
+ if (${JSON.stringify(process.argv.some(arg => arg.endsWith('-performance-only')))}) {
+   (window.fixtureRequests ??= []).push(url.pathname);
+   await new Promise(resolve => setTimeout(resolve, 40));
+ }
+ const monthRows = rows => {
+   const filters = url.searchParams.getAll('month_key');
+   const selected = rows.filter(row => filters.every(value => {
+     const month = value.slice(value.indexOf('.') + 1);
+     if (value.startsWith('gte.')) return row.month_key >= month;
+     if (value.startsWith('lte.')) return row.month_key <= month;
+     return row.month_key === month;
+   }));
+   const offset = Number(url.searchParams.get('offset') || 0);
+   const limit = Number(url.searchParams.get('limit') || selected.length);
+   return selected.slice(offset, offset + limit);
+ };
+ if (method==='GET' && table==='spend_logs' && localStorage.getItem('fixture:failActivityRead')) {
+   localStorage.removeItem('fixture:failActivityRead');
+   return new Response(JSON.stringify({message:'Test Home read failure'}),{status:400,headers:{'Content-Type':'application/json'}});
+ }
  if(method==='POST'&&localStorage.getItem('fixture:fail')){localStorage.removeItem('fixture:fail');return new Response(JSON.stringify({message:'Test save failure'}),{status:400,headers:{'Content-Type':'application/json'}});}
  const read=(key,fallback)=>JSON.parse(localStorage.getItem('fixture:'+key)||JSON.stringify(fallback));const write=(key,value)=>localStorage.setItem('fixture:'+key,JSON.stringify(value));
  if(method==='POST'&&table==='budget_settings'&&localStorage.getItem('fixture:failAnchor')){localStorage.removeItem('fixture:failAnchor');return new Response(JSON.stringify({message:'Test anchor failure'}),{status:400,headers:{'Content-Type':'application/json'}});}
@@ -33,8 +53,8 @@ window.fetch=async(input,options={})=>{
  else if(table==='categories')data=[{id:'bills',name:'Bills'},{id:'00000000-0000-4000-8000-000000000101',name:'Food'},{id:'income',name:'Income'}];
  else if(table==='line_items')data=[{id:'bill',category_id:'bills',payment_account_id:'checking',name:'Car Insurance',default_amount:1400,is_income:false,frequency:'every-week',plan_type:'scheduled_expense',ripple_type:'fixed',recurrence:{type:'weekly',daysOfWeek:[1]}},{id:'00000000-0000-4000-8000-000000000101',category_id:'00000000-0000-4000-8000-000000000101',payment_account_id:'checking',name:'Groceries',default_amount:100,is_income:false,frequency:'every-week',plan_type:'weekly_allowance',ripple_type:'flexible',include_in_cash_forecast:true},{id:'pay',category_id:'income',payment_account_id:'checking',name:'Paycheck',default_amount:2200,is_income:true,frequency:'every-week',recurrence:{type:'weekly',daysOfWeek:[4]}}];
  else if(table==='buoys')data=[{id:'savings',name:'Savings',current:0,goal:1000,auto_save:150,auto_save_day:14}];
- else if(table==='spend_logs'){let logs=read('logs',[]);if(method==='POST'){data={...JSON.parse(options.body),id:crypto.randomUUID(),created_at:new Date().toISOString()};logs.push(data);write('logs',logs);}else data=logs.filter(s=>s.month_key===url.searchParams.get('month_key')?.slice(3));}
- else if(table==='dock_item_states'){let states=read('states',[]);if(method==='POST'){const row=JSON.parse(options.body);const saved={...row,id:row.id||crypto.randomUUID(),created_at:new Date().toISOString()};states=states.filter(s=>!(s.item_id===row.item_id&&s.month_key===row.month_key&&s.week_index===row.week_index));states.push(saved);write('states',states);data=saved;}else if(url.searchParams.get('select')==='month_key')data=states.filter(s=>['upcoming','pending','adjusted'].includes(s.status)).sort((a,b)=>a.month_key.localeCompare(b.month_key)).slice(0,1);else data=states.filter(s=>!url.searchParams.has('month_key')||s.month_key===url.searchParams.get('month_key').slice(3));}
+ else if(table==='spend_logs'){let logs=read('logs',[]);if(method==='POST'){data={...JSON.parse(options.body),id:crypto.randomUUID(),created_at:new Date().toISOString()};logs.push(data);write('logs',logs);}else data=monthRows(logs);}
+ else if(table==='dock_item_states'){let states=read('states',[]);if(method==='POST'){const row=JSON.parse(options.body);const saved={...row,id:row.id||crypto.randomUUID(),created_at:new Date().toISOString()};states=states.filter(s=>!(s.item_id===row.item_id&&s.month_key===row.month_key&&s.week_index===row.week_index));states.push(saved);write('states',states);data=saved;}else if(url.searchParams.get('select')==='month_key')data=states.filter(s=>['upcoming','pending','adjusted'].includes(s.status)).sort((a,b)=>a.month_key.localeCompare(b.month_key)).slice(0,1);else data=monthRows(states);}
  return new Response(JSON.stringify(data),{status:200,headers:{'Content-Type':'application/json'}});
 };`});
 const visible="e=>e.checkVisibility()";
@@ -47,6 +67,125 @@ const viewport=async(width,mobile=false)=>{await send('Emulation.setDeviceMetric
 const check=async selector=>{assert.ok(await evaluate(`(()=>{const e=[...document.querySelectorAll(${JSON.stringify(selector)})].find(e=>e.checkVisibility());if(!e)return false;e.click();return true;})()`),selector);await pause(150);};
 const states=()=>evaluate("JSON.parse(localStorage.getItem('fixture:states')||'[]')");
 const waitFor=async expression=>{for(let i=0;i<100;i++){if(await evaluate("Boolean(" + expression + ")"))return;await pause(100);}throw Error('Timed out: '+expression);};
+if (process.argv.includes('--dock-performance-only') || process.argv.includes('--budget-performance-only')) {
+  const dock = process.argv.includes('--dock-performance-only');
+  const ready = dock ? "document.body.textContent.includes('Projected End')" : "document.body.innerText.includes('Wrap Week')";
+  await navigate(dock ? '/dock' : '/budget');
+  await waitFor(ready);
+  const requests = await evaluate('window.fixtureRequests');
+  console.log((dock ? 'Dock' : 'Budget') + ' initial data requests:', requests.length, '(user verification:', requests.filter(path => path === '/auth/v1/user').length + ')');
+  if (!process.argv.includes('--baseline')) {
+    assert.equal(requests.length, dock ? 10 : 8);
+    assert.equal(requests.filter(path => path === '/auth/v1/user').length, 1);
+    if (dock) {
+      await set('select[aria-label="Forecast horizon"]', '12');
+      await waitFor(ready);
+      await set('select[aria-label="Forecast horizon"]', '4');
+      await waitFor(ready);
+      assert.equal(await evaluate('window.fixtureRequests.length'), requests.length);
+      await set('select[aria-label="Forecast horizon"]', '12');
+      for (let step = 0; step < 5 && await evaluate('window.fixtureRequests.length') === requests.length; step++) {
+        await click('Next weeks');
+        await waitFor(ready);
+      }
+      assert.equal(await evaluate('window.fixtureRequests.length'), requests.length + 3, 'only new activity tables load as the range grows');
+    } else {
+      await evaluate("localStorage.setItem('fixture:failActivityRead', '1')");
+      await click('Previous month');
+      await waitFor("document.querySelector('[role=alert]')?.textContent.includes('Retry month')");
+      assert.equal(await evaluate("document.body.innerText.includes('Wrap Week')"), false, 'the previous month rows are hidden after a failed read');
+      await click('Retry month');
+      await waitFor(ready);
+      assert.equal(await evaluate("window.fixtureRequests.filter(path => path === '/auth/v1/user').length"), 1);
+    }
+    assert.equal(errors.length, 0);
+  }
+  return;
+}
+if (process.argv.includes('--home-performance-only')) {
+  await send('Page.addScriptToEvaluateOnNewDocument', {source: `
+    localStorage.setItem('fixture:cards', '1');
+    const perfObserver = new MutationObserver(() => {
+      if (document.querySelector('[data-home-low]') && document.querySelector('[data-summary=still-to-pay]')) {
+        window.fixtureHomeReady = performance.now();
+        perfObserver.disconnect();
+      }
+    });
+    perfObserver.observe(document, {childList:true, subtree:true});
+  `});
+  await navigate('/home');
+  await waitFor("document.querySelector('[data-home-low]') && document.querySelector('[data-summary=still-to-pay]')");
+  const requests = await evaluate("window.fixtureRequests");
+  const counts = Object.fromEntries([...new Set(requests)].map(path => [path, requests.filter(request => request === path).length]));
+  console.log('Home initial data requests:', counts);
+  console.log('Home ready in fixture (ms):', Math.round(await evaluate('window.fixtureHomeReady')));
+  if (!process.argv.includes('--baseline')) {
+    assert.equal(counts['/auth/v1/user'], 1);
+    for (const table of ['budget_settings', 'payment_accounts', 'categories', 'line_items', 'buoys', 'monthly_amounts', 'spend_logs']) {
+      assert.equal(counts['/rest/v1/' + table], 1, table);
+    }
+    assert.equal(counts['/rest/v1/dock_item_states'], 2, 'history floor and activity range');
+    assert.equal(requests.length, 10);
+    await evaluate(`localStorage.setItem('fixture:logs', JSON.stringify(Array.from({length: 501}, (_, index) => ({
+      id: 'paged-' + index, month_key: '2026-10', week_index: 2, amount: 1,
+      ripple_id: '00000000-0000-4000-8000-000000000101', payment_account_id: 'checking',
+      spend_date: '2026-10-11', created_at: '2026-10-11T16:00:00Z'
+    }))))`);
+    await send('Page.reload', {ignoreCache:true});
+    await waitFor("document.querySelector('#home-budget')?.parentElement.parentElement.innerText.includes('$501.00')");
+    assert.equal(await evaluate("window.fixtureRequests.filter(path => path === '/rest/v1/spend_logs').length"), 2);
+    await evaluate("localStorage.setItem('fixture:failActivityRead', '1')");
+    await send('Page.reload', {ignoreCache:true});
+    await waitFor("document.querySelector('[role=alert]')?.textContent.includes('Retry Home')");
+    assert.equal(await evaluate("Boolean(document.querySelector('[data-home-low]'))"), false);
+    await click('Retry Home');
+    await waitFor("document.querySelector('[data-home-low]') && document.querySelector('#home-budget').parentElement.parentElement.innerText.includes('$501.00')");
+
+    assert.equal(errors.length, 0);
+  }
+  return;
+}
+if (process.argv.includes('--wrap-week-only')) {
+  await viewport(390, true);
+  await navigate('/budget');
+  await click('Wrap Week');
+  const selectedWeek = await evaluate("Number(document.querySelector('#wrap-week-options select').value)");
+  const saveLabel = await evaluate("[...document.querySelectorAll('#wrap-week-options button')].find(button => button.textContent.startsWith('Save $')).textContent");
+  await evaluate("localStorage.setItem('fixture:fail', '1')");
+  await click(saveLabel);
+  await waitFor("document.querySelector('[role=alert]')?.textContent.includes('Could not wrap this week')");
+  assert.equal((await states()).length, 0);
+  await click(saveLabel);
+  await waitFor("document.body.innerText.includes('Wrapped')");
+  const [saved] = await states();
+  assert.equal(saved.week_index, selectedWeek);
+  assert.equal(saved.item_id, `one-time-cash:week-wrap:2026-10:${selectedWeek}`);
+  assert.ok(saved.actual_amount > 0);
+  assert.equal(saved.pending_until, '2026-10-11');
+
+  await navigate('/budget');
+  await click('Wrap Week');
+  const options = await evaluate("[...document.querySelector('#wrap-week-options select').options].map(option => Number(option.value))");
+  assert.ok(!options.includes(selectedWeek));
+  await click('Leave It');
+  assert.ok((await states()).some(row => row.note === 'Left in checking' && row.actual_amount === 0));
+
+  const currentWeek = Math.max(...options);
+  await evaluate(`localStorage.setItem('fixture:logs', JSON.stringify([{
+    id:'overspend', ripple_id:'00000000-0000-4000-8000-000000000101', month_key:'2026-10',
+    week_index:${currentWeek}, amount:2000, payment_account_id:'checking', spend_date:'2026-10-11', created_at:'2026-10-11T16:00:00Z'
+  }]))`);
+  await navigate('/budget');
+  await click('Wrap Week');
+  await click('Acknowledge');
+  await navigate('/budget');
+  assert.ok((await states()).some(row => row.week_index === currentWeek && row.note === 'Overspend acknowledged'));
+  assert.ok((await evaluate('document.body.innerText')).includes('Overspend acknowledged'));
+  assert.ok(!(await evaluate("[...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Wrap Week')")));
+  assert.deepEqual(errors, []);
+  console.log('PASS Wrap Week retry, savings, leave in checking, overspend, and persistence after reload');
+  return;
+}
 if(process.argv.includes('--home-only')){
  const initialHtml=fs.readFileSync('.next/server/app/home.html','utf8');
  assert.ok(initialHtml.includes('home-coastal-header')&&initialHtml.includes('Loading checking')&&initialHtml.includes('Loading cash outlook')&&initialHtml.includes('Loading credit cards'),'server shell matches new Home before hydration');

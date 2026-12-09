@@ -8,7 +8,7 @@ require.extensions['.ts'] = (module, filename) => {
   module._compile(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText, filename);
 };
 const { budgetActions } = require('../app/lib/budget-actions.ts');
-const { buildCurrentForwardBudgetSummary, buildCashEvents, getCalendarWeeksForMonth } = require('../app/lib/harbor-domain.ts');
+const { buildBudgetMonth, buildCurrentForwardBudgetSummary, buildCashEvents, getCalendarWeeksForMonth } = require('../app/lib/harbor-domain.ts');
 const { localBudgetRepo: repo } = require('../app/lib/repositories/local-budget-repo.ts');
 const store = new Map();
 global.localStorage = { getItem: (key) => store.get(key) ?? null, setItem: (key, value) => store.set(key, value), removeItem: (key) => store.delete(key) };
@@ -21,6 +21,15 @@ const amounts = { allowance: Object.fromEntries(weeks.map((_, i) => [i,100])) };
 const state = { monthKey: '2026-09', weekIndex: 2, itemId: item.id, itemKind: 'ripple', behaviorType: 'flexible_spend', status: 'skipped', plannedAmount: 100, actualAmount: 0, pendingUntil: '2026-09-15' };
 const summary = (states = [], logs = []) => buildCurrentForwardBudgetSummary({ settings, weeks, year: 2026, month: 8, amounts, dockStates: states, spendLogs: logs, today: new Date(2026,8,15) });
 const events = (states = [], logs = [], config = settings) => buildCashEvents({ settings: config, weeks, month: 8, monthKey: '2026-09', amounts, dockStates: states, spendLogs: logs, buoys: [] });
+test('Budget rows and summary count a moved occurrence once by its saved week and handle refunds', () => {
+  const moved = { ...state, status: 'cleared', pendingUntil: '2026-09-22', actualAmount: 70 };
+  const log = { id: 'refund', rippleId: item.id, weekIndex: 2, monthKey: '2026-09', date: '2026-09-16', amount: -10, paymentMethod: 'checking' };
+  const model = buildBudgetMonth({ settings, weeks, year: 2026, month: 8, amounts, dockStates: [moved], spendLogs: [log], today: new Date(2026,8,15) });
+  assert.equal(model.weeks[2].rows[0].spent, -10);
+  assert.equal(model.weeks[3].rows[0].dockState, undefined);
+  assert.deepEqual(model.summary.thisWeek, model.weeks[2].performance);
+  assert.equal(model.summary.monthPosition.spentSoFar, -10);
+});
 for (const planType of ['weekly_allowance','monthly_allowance','scheduled_expense']) {
  for (const paymentMethod of ['checking','card']) {
   test(`${planType}/${paymentMethod}: category and source independent actions`, () => {

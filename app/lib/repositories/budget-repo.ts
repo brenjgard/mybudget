@@ -1,5 +1,6 @@
 "use client";
 
+import { onboardingForUser } from "../onboarding-repo";
 import { localBudgetRepo } from "./local-budget-repo";
 import { supabaseBudgetRepo } from "./supabase-budget-repo";
 import type { CCCharge } from "../local-repo";
@@ -597,7 +598,49 @@ async function saveCardBalance(cardId: string, balance: number) {
   return saved;
 }
 
+async function loadBudgetContext({ forecast = false } = {}) {
+  const user = await supabaseBudgetRepo.getUser();
+
+  if (!user) {
+    return {
+      user,
+      settings: localBudgetRepo.loadSettings(),
+      checking: forecast ? localBudgetRepo.getCheckingAnchor() : { balance: null, updatedAt: undefined },
+      oldest: forecast ? localBudgetRepo.getEarliestUnresolvedDockMonth() : null,
+      buoys: forecast ? localBudgetRepo.getBuoys() : [],
+      async loadActivity(months: string[]) {
+        return {
+          amounts: Object.fromEntries(months.map(month => [month, localBudgetRepo.getMonthlyAmounts(month)])),
+          logs: months.flatMap(month => localBudgetRepo.getSpendLogs(month)),
+          states: months.flatMap(month => localBudgetRepo.getDockItemStates(month)),
+        };
+      },
+    };
+  }
+
+  const [{ settings, checking, accountKeys }, oldest, buoys] = await Promise.all([
+    supabaseBudgetRepo.loadActivitySettings(user.id),
+    forecast ? supabaseBudgetRepo.getEarliestUnresolvedDockMonthForUser(user.id) : null,
+    forecast ? supabaseBudgetRepo.getBuoysForUser(user.id).catch(() => localBudgetRepo.getBuoys()) : [],
+  ]);
+  if (settings) localBudgetRepo.saveSettings(settings);
+  if (forecast) localBudgetRepo.saveAnchorOverride(checking.balance);
+  return {
+    user, settings, checking, oldest, buoys,
+    loadActivity: (months: string[]) => supabaseBudgetRepo.loadActivityRange(user.id, accountKeys, months[0], months[months.length - 1]),
+  };
+}
+
+async function loadHomeContext() {
+  const { user, ...context } = await loadBudgetContext({ forecast: true });
+  return { ...context, setup: onboardingForUser(user) };
+}
+
+export type ActivityReader = Awaited<ReturnType<typeof loadBudgetContext>>["loadActivity"];
+
 export const budgetRepo = {
+  loadHomeContext,
+  loadBudgetContext,
   loadSettings,
   saveSettings,
   saveCardBalance,

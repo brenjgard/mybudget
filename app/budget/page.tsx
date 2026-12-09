@@ -10,26 +10,28 @@ import { budgetActions } from "../lib/budget-actions";
 import { DisclosureHeader } from "../components/DisclosureHeader";
 import { HarborLoading } from "../components/HarborLoading";
 import { useRouter } from "next/navigation";
-import { loadSettingsWithSupabaseFallback } from "../lib/budget-settings";
-import { budgetRepo } from "../lib/repositories/budget-repo";
+import { budgetRepo, type ActivityReader } from "../lib/repositories/budget-repo";
 import { getItemBehavior } from "../lib/ripple-type";
 import { buildProjectedAmounts } from "../lib/schedule";
 import type { AppSettings, DockItemState, LineItem, PaymentMethod, SpendLogEntry } from "../lib/types";
 import {
   addMonths,
-  buildCurrentForwardBudgetSummary,
-  budgetedForItemWeek,
+  buildBudgetMonth,
+  type BudgetWeekRow,
   formatMoney,
   formatShortDate,
   getCalendarWeeksForMonth,
+  getWeekWrap,
   isCardMethod,
   isoDate,
   monthKeyFor,
   paymentMethodLabel,
   weekIndexForDate,
+  weekWrapItemId,
 } from "../lib/harbor-domain";
 
-const BudgetHistoryContext = createContext<SpendLogEntry[]>([]);
+const emptyHistory = new Map<string, SpendLogEntry[]>();
+const BudgetHistoryContext = createContext<ReadonlyMap<string, SpendLogEntry[]>>(emptyHistory);
 
 type SpendTarget = { itemId: string; weekIndex?: number } | "global";
 type WeekStatus = "left" | "saved" | "over";
@@ -40,15 +42,6 @@ type SpendDraft = {
   paymentMethod: PaymentMethod;
   date: string;
   note: string;
-};
-
-type BudgetRow = {
-  item: LineItem;
-  budgeted: number;
-  spent: number;
-  remaining: number;
-  planned: number;
-  dockState?: DockItemState;
 };
 
 type WeekPerformance = {
@@ -71,13 +64,14 @@ export default function BudgetPage() {
   const [amounts, setAmounts] = useState<Record<string, Record<number, number>>>({});
   const [spendLogs, setSpendLogs] = useState<SpendLogEntry[]>([]);
   const [dockStates, setDockStates] = useState<DockItemState[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [monthLoading, setMonthLoading] = useState(false);
+  const [loadActivity, setLoadActivity] = useState<ActivityReader | null>(null);
+  const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeSpend, setActiveSpend] = useState<SpendTarget | null>(null);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<number, boolean>>({});
   const [showEarlierWeeks, setShowEarlierWeeks] = useState(false);
   const [wrappingWeek, setWrappingWeek] = useState<number | null>(null);
-  const [wrappedWeeks, setWrappedWeeks] = useState<Record<number, WeekStatus>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [spendError, setSpendError] = useState<string | null>(null);
   const [savingSpend, setSavingSpend] = useState(false);
@@ -94,6 +88,8 @@ export default function BudgetPage() {
   });
 
   const monthKey = monthKeyFor(year, month);
+  const monthReady = loadedMonth === monthKey;
+  const monthLoading = !monthReady && !loadError;
   const monthName = useMemo(() => new Date(year, month, 1).toLocaleString("en-US", { month: "long", year: "numeric" }), [month, year]);
   const weeks = useMemo(() => getCalendarWeeksForMonth(year, month), [month, year]);
   const today = useMemo(() => new Date(now.getFullYear(), now.getMonth(), now.getDate()), [now]);
@@ -115,22 +111,14 @@ export default function BudgetPage() {
   const futureWeekIndices = currentWeekIndex >= 0
     ? weekIndices.filter((index) => index > currentWeekIndex)
     : monthStart > today ? weekIndices : [];
-  const laterThisMonthWeekIndices = futureWeekIndices.filter((weekIndex) => weekRows(weekIndex).length > 0);
-
-  const recentSpendLogs = useMemo(() => [...spendLogs].sort((a, b) => (
-    b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
-  )), [spendLogs]);
-
-  const currentForward = useMemo(() => settings ? buildCurrentForwardBudgetSummary({
-    settings,
-    weeks,
-    month,
-    year,
-    amounts,
-    spendLogs,
-    dockStates,
-    today,
-  }) : null, [amounts, dockStates, month, settings, spendLogs, today, weeks, year]);
+  const budget = useMemo(() => settings && monthReady ? buildBudgetMonth({
+    settings, weeks, month, year, amounts, spendLogs, dockStates, today,
+  }) : null, [amounts, dockStates, month, monthReady, settings, spendLogs, today, weeks, year]);
+  const currentForward = budget?.summary;
+  const laterThisMonthWeekIndices = futureWeekIndices.filter(index => weekRows(index).length > 0);
+  const recentSpendLogs = budget?.recentSpendLogs ?? [];
+  const writing = savingSpend || savingWrapWeek !== null
+    || Object.values(savingRowIds).some(Boolean) || Object.values(deletingSpendIds).some(Boolean);
   const totals = {
     budgeted: currentForward?.monthPosition.plannedSpending ?? 0,
     spent: currentForward?.monthPosition.spentSoFar ?? 0,
@@ -145,7 +133,7 @@ export default function BudgetPage() {
   useEffect(() => {
     let cancelled = false;
     async function loadInitial() {
-      const savedSettings = await loadSettingsWithSupabaseFallback();
+      const { settings: savedSettings, loadActivity } = await budgetRepo.loadBudgetContext();
       if (cancelled) return;
       if (!savedSettings) {
         router.push("/setup");
@@ -170,39 +158,35 @@ export default function BudgetPage() {
           window.history.replaceState(null, "", window.location.pathname);
         }
       }
-      setLoaded(true);
+      setLoadActivity(() => loadActivity);
     }
-    void loadInitial();
+    void loadInitial().catch(error => {
+      if (!cancelled) setLoadError(error instanceof Error ? error.message : "Budget could not be loaded.");
+    });
     return () => {
       cancelled = true;
     };
   }, [router]);
 
   useEffect(() => {
-    if (!settings) return;
-    const activeSettings = settings;
+    if (!settings || !loadActivity) return;
     let cancelled = false;
-    async function loadMonth() {
-      setMonthLoading(true);
+    async function loadMonth(read: ActivityReader, activeSettings: AppSettings) {
+      setLoadError(null);
       try {
-        const [savedAmounts, savedSpendLogs, savedDockStates] = await Promise.all([
-          budgetRepo.getMonthlyAmounts(monthKey),
-          budgetRepo.getSpendLogs(monthKey),
-          budgetRepo.getDockItemStates(monthKey),
-        ]);
+        const { amounts, logs, states } = await read([monthKey]);
         if (cancelled) return;
-        setAmounts(buildProjectedAmounts(activeSettings, weeks, month, savedAmounts));
-        setSpendLogs(savedSpendLogs);
-        setDockStates(savedDockStates);
-      } finally {
-        if (!cancelled) setMonthLoading(false);
+        setAmounts(buildProjectedAmounts(activeSettings, weeks, month, amounts[monthKey] ?? {}));
+        setSpendLogs(logs);
+        setDockStates(states);
+        setLoadedMonth(monthKey);
+      } catch (error) {
+        if (!cancelled) setLoadError(error instanceof Error ? error.message : "The selected budget month could not be loaded.");
       }
     }
-    void loadMonth();
-    return () => {
-      cancelled = true;
-    };
-  }, [month, monthKey, settings, weeks]);
+    void loadMonth(loadActivity, settings);
+    return () => { cancelled = true; };
+  }, [loadActivity, loadAttempt, month, monthKey, settings, weeks]);
 
   useEffect(() => {
     if (!activeSpend) return;
@@ -215,7 +199,7 @@ export default function BudgetPage() {
 
   function changeMonth(value: string) {
     const [nextYear, nextMonth] = value.split("-").map(Number);
-    if (!nextYear || !nextMonth) return;
+    if (!nextYear || !nextMonth || (nextYear === year && nextMonth - 1 === month)) return;
     setYear(nextYear);
     setMonth(nextMonth - 1);
     resetTransientUi();
@@ -230,20 +214,18 @@ export default function BudgetPage() {
 
   function toggleWeek(weekIndex: number) {
     const hasSpendForm = activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex;
-    const expanded = (expandedWeeks[weekIndex] ?? weekIndex === currentWeekIndex) || hasSpendForm || wrappingWeek === weekIndex;
-    if (expanded) {
-      if (hasSpendForm) setActiveSpend(null);
-      if (wrappingWeek === weekIndex) setWrappingWeek(null);
-    }
+    const expanded = (expandedWeeks[weekIndex] ?? weekIndex === currentWeekIndex) || hasSpendForm;
+    if (expanded && hasSpendForm) setActiveSpend(null);
     setExpandedWeeks((current) => ({ ...current, [weekIndex]: !expanded }));
   }
 
   function resetTransientUi() {
+    setLoadedMonth(null);
+    setLoadError(null);
     setActiveSpend(null);
     setExpandedWeeks({});
     setShowEarlierWeeks(false);
     setWrappingWeek(null);
-    setWrappedWeeks({});
   }
 
   function defaultDateForWeek(weekIndex: number) {
@@ -254,38 +236,10 @@ export default function BudgetPage() {
     return isoDate(inMonthStart);
   }
 
-  function dateInWeek(dateValue: string | undefined, weekIndex: number) {
-    const week = weeks[weekIndex];
-    if (!dateValue || !week) return false;
-    const date = new Date(`${dateValue.slice(0, 10)}T00:00:00`);
-    return !Number.isNaN(date.getTime()) && date >= week.start && date <= week.end;
-  }
-
-  function dockStateForItemWeek(item: LineItem, weekIndex: number) {
-    return dockStates.find((state) => (
-      state.itemId === item.id
-      && state.itemKind === "ripple"
-      && (state.weekIndex === weekIndex || dateInWeek(state.pendingUntil, weekIndex))
-    ));
-  }
-
-  function plannedAmountForRow(item: LineItem, weekIndex: number) {
-    const week = weeks[weekIndex];
-    if (!week) return 0;
-    const scheduledDate = item.preferredPaymentDate ?? item.paymentDueDate;
-    if (scheduledDate) {
-      const date = new Date(`${scheduledDate.slice(0, 10)}T00:00:00`);
-      if (!Number.isNaN(date.getTime()) && date.getFullYear() === year && date.getMonth() === month) {
-        return date >= week.start && date <= week.end ? item.defaultAmount : 0;
-      }
-    }
-    return budgetedForItemWeek(amounts, item, week, weekIndex, month, weeks.length, year);
-  }
-
   function defaultAmountForItem(item: LineItem, weekIndex?: number) {
     if (weekIndex === undefined) {
-      const budgeted = weeks.reduce((sum, _week, index) => sum + plannedAmountForRow(item, index), 0) || item.defaultAmount;
-      const spent = spendLogs.filter((entry) => entry.rippleId === item.id).reduce((sum, entry) => sum + entry.amount, 0);
+      const budgeted = budget?.plannedByItem.get(item.id) || item.defaultAmount;
+      const spent = budget?.loggedByItem.get(item.id) ?? 0;
       return Math.max(budgeted - spent, 0).toFixed(2);
     }
 
@@ -330,7 +284,7 @@ export default function BudgetPage() {
     const amount = Number(spendDraft.amount);
     const date = new Date(`${spendDraft.date}T00:00:00`);
     const weekIndex = weekIndexForDate(weeks, date);
-    if (!settings || !item || !Number.isFinite(amount) || amount <= 0 || weekIndex < 0) return;
+    if (!monthReady || savingSpend || !settings || !item || !Number.isFinite(amount) || amount <= 0 || weekIndex < 0) return;
 
     setSavingSpend(true);
     setSpendError(null);
@@ -358,35 +312,47 @@ export default function BudgetPage() {
   }
 
   async function deleteSpend(entry: SpendLogEntry) {
+    if (!monthReady || deletingSpendIds[entry.id]) return;
+    setActionError(null);
     setDeletingSpendIds((current) => ({ ...current, [entry.id]: true }));
     try {
       await budgetRepo.deleteSpendLog(entry.monthKey, entry.id);
       setSpendLogs((current) => current.filter((candidate) => candidate.id !== entry.id));
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Spending could not be deleted.");
     } finally {
       setDeletingSpendIds((current) => ({ ...current, [entry.id]: false }));
     }
   }
 
-  async function saveUnderBudget(weekIndex: number, amount: number) {
-    const nextWeek = weeks[Math.min(weekIndex + 1, weeks.length - 1)] ?? weeks[weekIndex];
-    if (!nextWeek || amount <= 0) return;
+  async function wrapWeek(weekIndex: number, outcome: WeekStatus) {
+    const week = weeks[weekIndex];
+    if (!week || !monthReady || savingWrapWeek !== null || savedStatusForWeek(weekIndex)) return;
+    const amount = outcome === "saved" ? Math.round(weekPerformance(weekIndex).remaining * 100) / 100 : 0;
+    if (outcome === "saved" && amount <= 0) return;
+    const nextWeekStart = new Date(week.end);
+    nextWeekStart.setDate(nextWeekStart.getDate() + 1);
+    const savingsDate = nextWeekStart > today ? nextWeekStart : today;
+    setActionError(null);
     setSavingWrapWeek(weekIndex);
     try {
       const saved = await budgetRepo.saveDockItemState({
         monthKey,
-        weekIndex: Math.min(weekIndex + 1, weeks.length - 1),
-        itemId: `one-time-cash:${crypto.randomUUID()}`,
+        weekIndex,
+        itemId: weekWrapItemId(monthKey, weekIndex),
         itemKind: "ripple",
         behaviorType: "fixed_bill",
-        status: "upcoming",
+        status: outcome === "saved" ? "upcoming" : "cleared",
         plannedAmount: amount,
         actualAmount: amount,
-        pendingUntil: isoDate(nextWeek.start),
-        note: "Save under-budget money",
+        pendingUntil: outcome === "saved" ? isoDate(savingsDate) : undefined,
+        note: outcome === "saved" ? "Save under-budget money" : wrapOutcomeLabel(outcome, amount),
       });
-      setDockStates((current) => [saved, ...current]);
-      setWrappedWeeks((current) => ({ ...current, [weekIndex]: "saved" }));
+      setDockStates((current) => [...current.filter((state) => state.itemId !== saved.itemId || state.weekIndex !== saved.weekIndex), saved]);
       setWrappingWeek(null);
+      if (weekIndex !== currentWeekIndex) setShowEarlierWeeks(true);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not wrap this week. Please try again.");
     } finally {
       setSavingWrapWeek(null);
     }
@@ -397,7 +363,7 @@ export default function BudgetPage() {
     const date = weekIndex !== undefined ? defaultDateForWeek(weekIndex) : defaultSpendDate;
     const parsedDate = new Date(`${date}T00:00:00`);
     const targetWeekIndex = weekIndex ?? weekIndexForDate(weeks, parsedDate);
-    if (targetWeekIndex < 0) return;
+    if (!monthReady || targetWeekIndex < 0) return;
     const sourceMonthKey = monthKeyFor(parsedDate.getFullYear(), parsedDate.getMonth());
     const sourceWeeks = getCalendarWeeksForMonth(parsedDate.getFullYear(), parsedDate.getMonth());
     const sourceWeekIndex = Math.max(0, weekIndexForDate(sourceWeeks, parsedDate));
@@ -440,7 +406,7 @@ export default function BudgetPage() {
     const date = weekIndex !== undefined ? defaultDateForWeek(weekIndex) : defaultSpendDate;
     const parsedDate = new Date(`${date}T00:00:00`);
     const targetWeekIndex = weekIndex ?? weekIndexForDate(weeks, parsedDate);
-    if (targetWeekIndex < 0) return;
+    if (!monthReady || targetWeekIndex < 0) return;
     const sourceMonthKey = monthKeyFor(parsedDate.getFullYear(), parsedDate.getMonth());
     const sourceWeeks = getCalendarWeeksForMonth(parsedDate.getFullYear(), parsedDate.getMonth());
     const sourceWeekIndex = Math.max(0, weekIndexForDate(sourceWeeks, parsedDate));
@@ -475,52 +441,33 @@ export default function BudgetPage() {
   }
 
   function weekRows(weekIndex: number) {
-    const week = weeks[weekIndex];
-    if (!week) return [];
-    return budgetRows.map((item) => {
-      const dockState = dockStateForItemWeek(item, weekIndex);
-      const planned = plannedAmountForRow(item, weekIndex);
-      const adjusted = dockState?.status !== "cleared" && dockState?.status !== "skipped" && dockState?.actualAmount !== undefined
-        ? Number(dockState.actualAmount)
-        : dockState?.status === "cleared" ? Number(dockState.plannedAmount ?? planned) : planned;
-      const loggedSpend = spendLogs.filter((entry) => entry.rippleId === item.id && entry.weekIndex === weekIndex).reduce((sum, entry) => sum + entry.amount, 0);
-      const spent = loggedSpend > 0 ? loggedSpend : dockState?.status === "cleared" ? Number(dockState.actualAmount ?? dockState.plannedAmount ?? adjusted) : 0;
-      const budgeted = dockState?.status === "skipped" ? 0 : adjusted;
-      return { item, budgeted, spent, remaining: budgeted - spent, planned, dockState };
-    }).filter((row) => row.planned > 0 || row.budgeted > 0 || row.spent > 0 || row.dockState?.status === "skipped");
+    return budget?.weeks[weekIndex]?.rows ?? [];
   }
 
   function weekPerformance(weekIndex: number) {
-    return weekRows(weekIndex).reduce<WeekPerformance>((sum, row) => ({
-      budgeted: sum.budgeted + row.budgeted,
-      spent: sum.spent + row.spent,
-      remaining: sum.remaining + row.remaining,
-    }), { budgeted: 0, spent: 0, remaining: 0 });
+    return budget?.weeks[weekIndex]?.performance ?? { budgeted: 0, spent: 0, remaining: 0 };
   }
 
   function savedStatusForWeek(weekIndex: number): WeekStatus | undefined {
-    const savedForWeek = dockStates.some((state) => (
-      state.note === "Save under-budget money" &&
-      state.weekIndex === Math.min(weekIndex + 1, weeks.length - 1)
-    ));
-    return wrappedWeeks[weekIndex] ?? (savedForWeek ? "saved" : undefined);
+    const wrap = getWeekWrap(dockStates, weekIndex);
+    if (!wrap) return undefined;
+    if (wrap.note === "Overspend acknowledged") return "over";
+    return wrap.note === "Left in checking" ? "left" : "saved";
   }
 
-  function markWrapped(weekIndex: number, status: WeekStatus) {
-    setWrappedWeeks((current) => ({ ...current, [weekIndex]: status }));
-    setWrappingWeek(null);
-  }
+  const wrappableWeeks = !monthReady ? [] : [...earlierWeekIndices, ...(currentWeekIndex >= 0 ? [currentWeekIndex] : [])]
+    .filter((index) => !savedStatusForWeek(index) && weekRows(index).length > 0);
 
-  if (!loaded || !settings) {
+  if (!loadActivity || !settings) {
     return (
       <main className="flex flex-1 items-center justify-center bg-harbor-offwhite text-harbor-navy">
-        <div className="rounded-lg border border-harbor-teal-light bg-white px-5 py-4 text-sm shadow-sm"><HarborLoading label="Loading Budget" /></div>
+        <div className="rounded-lg border border-harbor-teal-light bg-white px-5 py-4 text-sm shadow-sm">{loadError ? <><p role="alert">{loadError}</p><button onClick={() => window.location.reload()} className="mt-3 min-h-11 rounded-lg border px-4">Retry loading Budget</button></> : <HarborLoading label="Loading Budget" />}</div>
       </main>
     );
   }
 
   return (
-    <BudgetHistoryContext.Provider value={spendLogs}>
+    <BudgetHistoryContext.Provider value={budget?.historyByItem ?? emptyHistory}>
     <main className="harbor-page flex-1 p-3 text-harbor-navy sm:p-4">
       <div className="mx-auto max-w-[1120px] space-y-4 sm:space-y-6">
         <header className="grid grid-cols-[1fr_auto] items-center gap-2 sm:grid-cols-[auto_1fr_auto]">
@@ -528,26 +475,63 @@ export default function BudgetPage() {
           <button type="button" aria-label="Add to Budget" aria-haspopup="dialog" onClick={() => setShowAddMenu(true)} className="col-start-2 row-start-1 min-h-11 min-w-11 rounded-xl border border-harbor-teal-light bg-white text-2xl text-harbor-teal sm:col-start-3">+</button>
           <div className="col-span-2 flex flex-wrap items-center justify-center gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1">
             <div className="flex w-full items-center justify-between gap-1 sm:w-auto">
-              <button type="button" aria-label="Previous month" disabled={monthLoading} onClick={() => nudgeMonth(-1)} className="min-h-11 min-w-11 rounded-lg text-2xl text-harbor-teal hover:bg-white disabled:opacity-45">&lsaquo;</button>
+              <button type="button" aria-label="Previous month" disabled={monthLoading || writing} onClick={() => nudgeMonth(-1)} className="min-h-11 min-w-11 rounded-lg text-2xl text-harbor-teal hover:bg-white disabled:opacity-45">&lsaquo;</button>
               <label className="relative flex min-h-11 min-w-0 items-center rounded-lg bg-white px-4 font-semibold focus-within:outline-2 focus-within:outline-harbor-teal">
                 <span aria-hidden="true">{monthName}</span>
-                <input aria-label="Choose budget month" type="month" disabled={monthLoading} value={monthKey} onClick={(event) => { try { event.currentTarget.showPicker(); } catch { /* Native input fallback. */ } }} onChange={(event) => changeMonth(event.target.value)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 focus:opacity-100 focus:bg-white" />
+                <input aria-label="Choose budget month" type="month" disabled={monthLoading || writing} value={monthKey} onClick={(event) => { try { event.currentTarget.showPicker(); } catch { /* Native input fallback. */ } }} onChange={(event) => changeMonth(event.target.value)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 focus:opacity-100 focus:bg-white" />
               </label>
-              <button type="button" aria-label="Next month" disabled={monthLoading} onClick={() => nudgeMonth(1)} className="min-h-11 min-w-11 rounded-lg text-2xl text-harbor-teal hover:bg-white disabled:opacity-45">&rsaquo;</button>
+              <button type="button" aria-label="Next month" disabled={monthLoading || writing} onClick={() => nudgeMonth(1)} className="min-h-11 min-w-11 rounded-lg text-2xl text-harbor-teal hover:bg-white disabled:opacity-45">&rsaquo;</button>
             </div>
-            {monthKey !== monthKeyFor(now.getFullYear(), now.getMonth()) && <button type="button" disabled={monthLoading} onClick={() => changeMonth(monthKeyFor(now.getFullYear(), now.getMonth()))} className="min-h-11 px-2 text-sm font-semibold text-harbor-teal">This month</button>}
+            {monthKey !== monthKeyFor(now.getFullYear(), now.getMonth()) && <button type="button" disabled={monthLoading || writing} onClick={() => changeMonth(monthKeyFor(now.getFullYear(), now.getMonth()))} className="min-h-11 px-2 text-sm font-semibold text-harbor-teal">This month</button>}
           </div>
         </header>
         <ActionSheet open={showAddMenu} title="Add to Budget" onClose={() => setShowAddMenu(false)}>
-          <button type="button" disabled={monthLoading} onClick={() => { setShowAddMenu(false); openGlobalSpend(); }} className="bg-harbor-teal/10 font-semibold text-harbor-teal">Log Spend</button>
+          <button type="button" disabled={!monthReady} onClick={() => { setShowAddMenu(false); openGlobalSpend(); }} className="bg-harbor-teal/10 font-semibold text-harbor-teal">Log Spend</button>
           <Link href="/settings?add=budget#ripples" onClick={() => setShowAddMenu(false)} className="bg-slate-50 font-semibold">Add Budget Item</Link>
           <Link href="/settings#ripples" className="text-sm text-harbor-navy/65">Manage budget items</Link>
         </ActionSheet>
         {actionError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-harbor-red">{actionError}</p>}
+        {loadError && <div role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-harbor-red">{loadError}<button type="button" onClick={() => { setLoadError(null); setLoadAttempt(value => value + 1); }} className="ml-3 min-h-11 font-semibold underline">Retry month</button></div>}
         {monthLoading && (
           <div className="rounded-lg border border-harbor-teal-light bg-white px-4 py-3 text-sm font-semibold text-harbor-navy/50 shadow-sm">
             <HarborLoading compact label="Loading month" />
           </div>
+        )}
+
+        {monthReady && <>
+        {wrappableWeeks.length > 0 && (
+          <section className="rounded-xl border border-harbor-teal-light bg-white p-3">
+            <button type="button" aria-expanded={wrappingWeek !== null} aria-controls="wrap-week-options"
+              onClick={() => setWrappingWeek(wrappingWeek === null ? wrappableWeeks[0] : null)}
+              disabled={savingWrapWeek !== null}
+              className="min-h-11 rounded-md bg-harbor-teal px-4 text-sm font-semibold text-white disabled:opacity-50">
+              Wrap Week
+            </button>
+            <div id="wrap-week-options" hidden={wrappingWeek === null}>
+              {wrappingWeek !== null && (
+                <>
+                  <label className="mt-3 flex flex-wrap items-center gap-2 text-sm font-semibold">
+                    Budget week
+                    <select value={wrappingWeek} disabled={savingWrapWeek !== null}
+                      onChange={(event) => setWrappingWeek(Number(event.target.value))}
+                      className="min-h-11 rounded-md border border-slate-200 bg-white px-2">
+                      {wrappableWeeks.map((index) => (
+                        <option key={index} value={index}>{index === currentWeekIndex ? "This Week · " : ""}{weeks[index].label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <WrapDecision
+                    performance={weekPerformance(wrappingWeek)}
+                    onSave={() => void wrapWeek(wrappingWeek, "saved")}
+                    onLeave={() => void wrapWeek(wrappingWeek, "left")}
+                    onOver={() => void wrapWeek(wrappingWeek, "over")}
+                    onCancel={() => setWrappingWeek(null)}
+                    saving={savingWrapWeek !== null}
+                  />
+                </>
+              )}
+            </div>
+          </section>
         )}
 
         {shouldUseForwardSummary && currentForward ? (
@@ -610,10 +594,10 @@ export default function BudgetPage() {
             rows={weekRows(currentWeekIndex)}
             performance={weekPerformance(currentWeekIndex)}
             status={savedStatusForWeek(currentWeekIndex)}
-            isExpanded={(expandedWeeks[currentWeekIndex] ?? true) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === currentWeekIndex || wrappingWeek === currentWeekIndex}
+            wrappedSavings={getWeekWrap(dockStates, currentWeekIndex)?.plannedAmount}
+            isExpanded={(expandedWeeks[currentWeekIndex] ?? true) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === currentWeekIndex}
             isFeatured
             isPast={false}
-            isWrapping={wrappingWeek === currentWeekIndex}
             activeSpend={activeSpend}
             settings={settings}
             spendDraft={spendDraft}
@@ -627,13 +611,7 @@ export default function BudgetPage() {
             spendError={spendError}
             savingSpend={savingSpend}
             savingRowIds={savingRowIds}
-            savingWrap={savingWrapWeek === currentWeekIndex}
             onToggle={() => toggleWeek(currentWeekIndex)}
-            onStartWrap={() => setWrappingWeek(currentWeekIndex)}
-            onCancelWrap={() => setWrappingWeek(null)}
-            onSaveWrap={() => void saveUnderBudget(currentWeekIndex, weekPerformance(currentWeekIndex).remaining)}
-            onLeaveWrap={() => markWrapped(currentWeekIndex, "left")}
-            onOverWrap={() => markWrapped(currentWeekIndex, "over")}
           />
         )}
 
@@ -649,10 +627,10 @@ export default function BudgetPage() {
                 rows={weekRows(weekIndex)}
                 performance={weekPerformance(weekIndex)}
                 status={savedStatusForWeek(weekIndex)}
+                wrappedSavings={getWeekWrap(dockStates, weekIndex)?.plannedAmount}
                 isExpanded={Boolean(expandedWeeks[weekIndex])}
                 isFeatured={false}
                 isPast={false}
-                isWrapping={false}
                 activeSpend={activeSpend}
                 settings={settings}
                 spendDraft={spendDraft}
@@ -666,13 +644,7 @@ export default function BudgetPage() {
                 spendError={spendError}
                 savingSpend={savingSpend}
                 savingRowIds={savingRowIds}
-                savingWrap={false}
                 onToggle={() => toggleWeek(weekIndex)}
-                onStartWrap={() => undefined}
-                onCancelWrap={() => undefined}
-                onSaveWrap={() => undefined}
-                onLeaveWrap={() => undefined}
-                onOverWrap={() => undefined}
               />
             ))}
           </section>
@@ -699,10 +671,10 @@ export default function BudgetPage() {
                 rows={weekRows(weekIndex)}
                 performance={weekPerformance(weekIndex)}
                 status={savedStatusForWeek(weekIndex)}
-                isExpanded={Boolean(expandedWeeks[weekIndex]) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex || wrappingWeek === weekIndex}
+                wrappedSavings={getWeekWrap(dockStates, weekIndex)?.plannedAmount}
+                isExpanded={Boolean(expandedWeeks[weekIndex]) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex}
                 isFeatured={false}
                 isPast
-                isWrapping={wrappingWeek === weekIndex}
                 activeSpend={activeSpend}
                 settings={settings}
                 spendDraft={spendDraft}
@@ -716,16 +688,7 @@ export default function BudgetPage() {
                 spendError={spendError}
                 savingSpend={savingSpend}
                 savingRowIds={savingRowIds}
-                savingWrap={savingWrapWeek === weekIndex}
                 onToggle={() => toggleWeek(weekIndex)}
-                onStartWrap={() => {
-                  setExpandedWeeks((current) => ({ ...current, [weekIndex]: true }));
-                  setWrappingWeek(weekIndex);
-                }}
-                onCancelWrap={() => setWrappingWeek(null)}
-                onSaveWrap={() => void saveUnderBudget(weekIndex, weekPerformance(weekIndex).remaining)}
-                onLeaveWrap={() => markWrapped(weekIndex, "left")}
-                onOverWrap={() => markWrapped(weekIndex, "over")}
               />
             ))}
           </section>
@@ -743,6 +706,7 @@ export default function BudgetPage() {
           />
           </details>
         )}
+        </>}
       </div>
     </main>
     </BudgetHistoryContext.Provider>
@@ -756,7 +720,7 @@ function MonthOverview({
   onToggleEarlierWeeks,
 }: {
   monthName: string;
-  summary: ReturnType<typeof buildCurrentForwardBudgetSummary>;
+  summary: ReturnType<typeof buildBudgetMonth>["summary"];
   showEarlierWeeks: boolean;
   onToggleEarlierWeeks: () => void;
 }) {
@@ -798,10 +762,10 @@ function WeekSection({
   rows,
   performance,
   status,
+  wrappedSavings,
   isExpanded,
   isFeatured,
   isPast,
-  isWrapping,
   activeSpend,
   settings,
   spendDraft,
@@ -815,24 +779,18 @@ function WeekSection({
   spendError,
   savingSpend,
   savingRowIds,
-  savingWrap,
   onToggle,
-  onStartWrap,
-  onCancelWrap,
-  onSaveWrap,
-  onLeaveWrap,
-  onOverWrap,
 }: {
   title: string;
   weekIndex: number;
   weekLabel: string;
-  rows: BudgetRow[];
+  rows: BudgetWeekRow[];
   performance: WeekPerformance;
   status?: WeekStatus;
+  wrappedSavings?: number;
   isExpanded: boolean;
   isFeatured: boolean;
   isPast: boolean;
-  isWrapping: boolean;
   activeSpend: SpendTarget | null;
   settings: AppSettings;
   spendDraft: SpendDraft;
@@ -846,13 +804,7 @@ function WeekSection({
   spendError: string | null;
   savingSpend: boolean;
   savingRowIds: Record<string, boolean>;
-  savingWrap: boolean;
   onToggle: () => void;
-  onStartWrap: () => void;
-  onCancelWrap: () => void;
-  onSaveWrap: () => void;
-  onLeaveWrap: () => void;
-  onOverWrap: () => void;
 }) {
   const grouped = groupRowsByChart(rows);
   const underOverLabel = performance.remaining >= 0 ? `${formatMoney(performance.remaining)} under` : `${formatMoney(Math.abs(performance.remaining))} over`;
@@ -866,31 +818,16 @@ function WeekSection({
           <div className="flex flex-wrap items-center gap-2">
             <h2 className={`${isFeatured ? "text-2xl" : "text-base"} font-bold`}>{title}</h2>
             {isFeatured && <span className="rounded-full bg-harbor-teal/10 px-2 py-0.5 text-xs font-semibold text-harbor-teal">{weekLabel}</span>}
-            {!isFeatured && status && <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-harbor-navy/55">Wrapped</span>}
+            {status && <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-harbor-navy/55">Wrapped</span>}
           </div>
           {!isFeatured && <p className="mt-1 text-sm font-semibold text-harbor-navy/70">{underOverLabel}</p>}
           <p className={`${isFeatured ? "mt-2 text-sm" : "text-xs"} text-harbor-navy/55`}>
             Budgeted {formatMoney(performance.budgeted)} | Spent {formatMoney(performance.spent)} | Remaining {formatMoney(performance.remaining)}
           </p>
-          {status && <p className="mt-1 text-xs font-semibold text-harbor-navy/50">Outcome: {wrapOutcomeLabel(status, performance.remaining)}</p>}
+          {status && <p className="mt-1 text-xs font-semibold text-harbor-navy/50">Outcome: {wrapOutcomeLabel(status, wrappedSavings ?? 0)}</p>}
         </div>
 
       </DisclosureHeader>
-
-      {isPast && !status && !isWrapping && performance.budgeted > 0 && (
-        <button type="button" disabled={savingWrap} onClick={onStartWrap} className="mt-3 min-h-11 rounded-md bg-harbor-teal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">Wrap Week</button>
-      )}
-
-      {isWrapping && (
-        <WrapDecision
-          performance={performance}
-          onSave={onSaveWrap}
-          onLeave={onLeaveWrap}
-          onOver={onOverWrap}
-          onCancel={onCancelWrap}
-          saving={savingWrap}
-        />
-      )}
 
       {isExpanded && (
         <div className={`${isFeatured ? "mt-4" : "mt-3"} space-y-4`}>
@@ -922,7 +859,7 @@ function WeekSection({
 
 function ChartRows({ chart, rows, weekIndex, onOpenSpend, onMarkRow, onAdjustRow, savingRowIds }: {
   chart: string;
-  rows: BudgetRow[];
+  rows: BudgetWeekRow[];
   weekIndex?: number;
   onOpenSpend: (item: LineItem, weekIndex?: number) => void;
   onMarkRow: (item: LineItem, weekIndex: number | undefined, status: "cleared" | "skipped" | "upcoming") => void | Promise<void>;
@@ -964,6 +901,7 @@ function ChartRows({ chart, rows, weekIndex, onOpenSpend, onMarkRow, onAdjustRow
       </DisclosureHeader>
       {expanded && <div className="divide-y divide-slate-100 px-4">
         {rows.map((row) => {
+          const itemHistory = history.get(row.item.id) ?? [];
           const actions = budgetActions(row.item, row.dockState, row.spent, row.remaining);
           const isEditing = editingItemId === row.item.id;
           const saving = Boolean(savingRowIds[`${row.item.id}:${weekIndex ?? "month"}`]);
@@ -989,14 +927,14 @@ function ChartRows({ chart, rows, weekIndex, onOpenSpend, onMarkRow, onAdjustRow
                 {actions.done && <button type="button" disabled={saving} onClick={() => void onMarkRow(row.item, weekIndex, "cleared")} className="min-h-11 rounded-md bg-harbor-teal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{saving ? "Saving..." : actions.primaryLabel}</button>}
                 {actions.spend && <button type="button" disabled={saving} onClick={() => onOpenSpend(row.item, weekIndex)} className="min-h-11 rounded-md bg-harbor-teal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{actions.primaryLabel}</button>}
                 {(actions.edit || actions.skip) && <button type="button" aria-label={`More actions for ${row.item.name}`} aria-haspopup="dialog" disabled={saving} onClick={() => setMenuItemId(row.item.id)} className="min-h-11 min-w-11 rounded-lg bg-slate-50 text-lg">&#8226;&#8226;&#8226;</button>}
-                <ActionSheet open={detailItemId === row.item.id} title={row.item.name} onClose={() => setDetailItemId(null)}>
+                {detailItemId === row.item.id && <ActionSheet open title={row.item.name} onClose={() => setDetailItemId(null)}>
                   <div className="text-center"><p className="text-xl font-bold">{formatMoney(row.budgeted)} planned</p><p className="mt-1 text-xs text-slate-500">{row.item.category} &middot; {actions.recordedLabel === "Spent" ? "Allowance" : "Bill"}</p></div>
                   <div className="my-2"><div className="h-1.5 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-harbor-teal" style={{ width: `${row.budgeted > 0 ? Math.min(100, row.spent / row.budgeted * 100) : 0}%` }} /></div><p className="mt-2 text-xs text-slate-500">{formatMoney(row.spent)} {actions.recordedLabel.toLowerCase()} &middot; {formatMoney(row.remaining)} left</p></div>
                   {(actions.spend || actions.done) && <button disabled={saving} className="bg-harbor-teal font-semibold text-white" onClick={() => { setDetailItemId(null); if (actions.spend) onOpenSpend(row.item, weekIndex); else void onMarkRow(row.item, weekIndex, "cleared"); }}>{actions.primaryLabel}</button>}
-                  <section className="mt-3 border-t pt-3"><h3 className="text-sm font-bold">Spending in this month</h3>{history.filter((entry) => entry.rippleId === row.item.id).length ? <ul className="mt-2 divide-y divide-slate-100">{history.filter((entry) => entry.rippleId === row.item.id).sort((a, b) => b.date.localeCompare(a.date)).slice(0, allHistory ? undefined : 5).map((entry) => <li key={entry.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span>{formatShortDate(new Date(`${entry.date}T00:00:00`))} &middot; {entry.note || row.item.name}</span><strong>{formatMoney(entry.amount)}</strong></li>)}</ul> : <p className="mt-2 text-xs text-slate-500">No recorded spending this month.</p>}{!allHistory && history.filter((entry) => entry.rippleId === row.item.id).length > 5 && <button onClick={() => setAllHistory(true)} className="min-h-11 text-sm text-teal-700">View all spending</button>}</section>
+                  <section className="mt-3 border-t pt-3"><h3 className="text-sm font-bold">Spending in this month</h3>{itemHistory.length ? <ul className="mt-2 divide-y divide-slate-100">{itemHistory.slice(0, allHistory ? undefined : 5).map((entry) => <li key={entry.id} className="flex items-center justify-between gap-3 py-2 text-xs"><span>{formatShortDate(new Date(`${entry.date}T00:00:00`))} &middot; {entry.note || row.item.name}</span><strong>{formatMoney(entry.amount)}</strong></li>)}</ul> : <p className="mt-2 text-xs text-slate-500">No recorded spending this month.</p>}{!allHistory && itemHistory.length > 5 && <button onClick={() => setAllHistory(true)} className="min-h-11 text-sm text-teal-700">View all spending</button>}</section>
                   {actions.edit && <button onClick={() => { setDetailItemId(null); setEditingItemId(row.item.id); setAmountDraft(row.budgeted.toFixed(2)); }} className="border-t text-sm">Edit this occurrence</button>}
                   {actions.skip && <button disabled={saving} onClick={() => { setDetailItemId(null); void onMarkRow(row.item, weekIndex, "skipped"); }} className="text-sm text-red-600">Skip this occurrence</button>}
-                </ActionSheet>
+                </ActionSheet>}
                 <ActionSheet open={menuItemId === row.item.id} title={row.item.name} onClose={() => setMenuItemId(null)}>
                   {actions.edit && <button type="button" disabled={saving} onClick={() => { setMenuItemId(null); setEditingItemId(row.item.id); setAmountDraft(row.budgeted.toFixed(2)); }} className="bg-slate-50">Edit this occurrence</button>}
                   {actions.skip && <button type="button" disabled={saving} onClick={() => { setMenuItemId(null); void onMarkRow(row.item, weekIndex, "skipped"); }} className="text-harbor-red">Skip this occurrence</button>}
@@ -1048,7 +986,9 @@ function WrapDecision({ performance, onSave, onLeave, onOver, onCancel, saving =
       <div className="mt-3 rounded-md border border-harbor-teal-light bg-harbor-offwhite px-3 py-3">
         <p className="text-sm font-semibold text-harbor-green">You finished {formatMoney(performance.remaining)} under budget.</p>
         <div className="mt-3 flex flex-wrap gap-2">
-          <button type="button" disabled={saving} onClick={onSave} className="rounded-md bg-harbor-teal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{saving ? "Saving..." : `Save ${formatMoney(performance.remaining)}`}</button>
+          {Math.round(performance.remaining * 100) > 0 && (
+            <button type="button" disabled={saving} onClick={onSave} className="rounded-md bg-harbor-teal px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50">{saving ? "Saving..." : `Save ${formatMoney(performance.remaining)}`}</button>
+          )}
           <button type="button" disabled={saving} onClick={onLeave} className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-harbor-navy/65 disabled:opacity-50">Leave It</button>
           <button type="button" disabled={saving} onClick={onCancel} className="rounded-md px-3 py-1.5 text-xs font-semibold text-harbor-navy/45 disabled:opacity-50">Cancel</button>
         </div>
@@ -1200,8 +1140,8 @@ function SpendForm({
   );
 }
 
-function groupRowsByChart(rows: BudgetRow[]) {
-  return rows.reduce<Record<string, BudgetRow[]>>((result, row) => {
+function groupRowsByChart(rows: BudgetWeekRow[]) {
+  return rows.reduce<Record<string, BudgetWeekRow[]>>((result, row) => {
     const chart = row.item.category || "Other";
     return { ...result, [chart]: [...(result[chart] ?? []), row] };
   }, {});

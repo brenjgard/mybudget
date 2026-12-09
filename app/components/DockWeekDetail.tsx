@@ -5,7 +5,6 @@ import { Fragment, useId, useState } from "react";
 import { FinancialInput } from "./FinancialInput";
 import { budgetActions } from "../lib/budget-actions";
 import { formatMoney, formatShortDate, isoDate } from "../lib/harbor-domain";
-import { weekProjection } from "../lib/dock-view";
 import type { HarborCashEvent, HarborWeekForecast } from "../lib/harbor-domain";
 import type { LineItem } from "../lib/types";
 
@@ -28,7 +27,7 @@ export function DesktopDockWeek({ week, completed, items, saving, onDone, onSkip
   const [message, setMessage] = useState("");
   const events = [...week.events, ...completed].sort((a, b) => a.date.getTime() - b.date.getTime() || (a.kind === "income" ? 0 : 1) - (b.kind === "income" ? 0 : 1) || a.label.localeCompare(b.label));
   const selected = week.events.filter((event) => selection.includes(event.id));
-  const balances = new Map(weekProjection(week).filter((point) => point.event).map((point) => [point.event!.id, point.balance]));
+  const balances = new Map(week.points.filter((point) => point.event).map((point) => [point.event!.id, point.balance]));
   const largest = week.events.filter((event) => event.kind !== "income").sort((a, b) => b.amount - a.amount)[0];
   const labelFor = (event: HarborCashEvent) => {
     const item = items.find((candidate) => candidate.id === event.itemId);
@@ -100,7 +99,7 @@ function DockIcon({ kind }: { kind: "calendar" | "edit" | "skip" }) {
 }
 
 export function DockWeekInsights({ week }: { week: HarborWeekForecast }) {
-  const projected = weekProjection(week);
+  const projected = week.points;
   const points = [...projected, { date: week.week.end, balance: week.ending }];
   const upper = Math.max(0, ...points.map((point) => point.balance));
   const lower = Math.min(0, ...points.map((point) => point.balance));

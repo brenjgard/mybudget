@@ -6,7 +6,7 @@ require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
 }).outputText, filename);
 const { statementProgress, expectedCardBalance, allocatedCardBalance } = require('../app/lib/card-payments.ts');
-const { buildCashEvents, buildDockProjection, getCalendarWeeksForMonth } = require('../app/lib/harbor-domain.ts');
+const { buildCashEvents, buildDockForecast, getCalendarWeeksForMonth, getCalendarWeeksForRange } = require('../app/lib/harbor-domain.ts');
 let checks = 0;
 const test = (name, fn) => { fn(); checks++; console.log('PASS ' + name); };
 const cards = ['chase', 'mileage'].map(id => ({id, label:id, currentBalance:2500, currentBalanceUpdatedAt:'2026-09-25T12:00:00Z', statementClosingDay:30, paymentDueDay:15}));
@@ -18,7 +18,12 @@ const buildEvents = states => ['2026-09','2026-10'].flatMap(monthKey => {
   const month=Number(monthKey.slice(5))-1;
   return buildCashEvents({settings:{checkingBalance:3900,creditCards:cards,lineItems:[],categories:[]},monthKey,month,weeks:getCalendarWeeksForMonth(2026,month),amounts:{},spendLogs:[],dockStates:states.filter(s=>s.monthKey===monthKey),cardPaymentStates:states,buoys:[]});
 });
-const low = (states, balance, start) => Math.min(...buildDockProjection(buildEvents(states),balance,new Date(start+'T00:00:00'),new Date('2026-10-31T00:00:00')).map(p=>p.balance));
+const low = (states, balance, start) => {
+  const startDate = new Date(start + 'T00:00:00');
+  const end = new Date('2026-10-31T00:00:00');
+  const weeks = getCalendarWeeksForRange(startDate, 6);
+  return Math.min(...buildDockForecast(buildEvents(states).filter(event => event.date >= startDate && event.date <= end), balance, weeks).map(week => week.lowest));
+};
 test('Chase/Mileage: paying $2,000 across month end preserves the real -$1,100 low point', () => {
   assert.equal(low(payments,3900,'2026-09-29'),-1100);
   // The bank checking snapshot is updated after the two payments; card snapshots remain unchanged.

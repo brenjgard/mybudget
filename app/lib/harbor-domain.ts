@@ -46,6 +46,7 @@ export type HarborWeekForecast = {
   lowestDate: Date;
   events: HarborCashEvent[];
   days: HarborDockDay[];
+  points: HarborProjectionPoint[];
 };
 
 export type HarborProjectionPoint = {
@@ -54,39 +55,16 @@ export type HarborProjectionPoint = {
   event?: HarborCashEvent;
 };
 
-export type HarborBudgetGroup = {
-  category: string;
-  budgeted: number;
-  spent: number;
-  remaining: number;
-  weeklyItems: HarborBudgetItem[];
-  monthlyItems: HarborBudgetItem[];
-};
-
-export type HarborBudgetItem = {
-  item: LineItem;
-  budgeted: number;
-  spent: number;
-  remaining: number;
-  cadence: "weekly" | "monthly";
-};
-
 export type HarborCardObligation = {
   card: CreditCardAccount;
-  cycleStart: Date;
-  cycleEnd: Date;
   dueDate: Date;
-  anchorAmount: number;
-  newSpending: number;
-  allocatedClosedObligations: number;
   amount: number;
-  scheduled: number;
-  remaining: number;
-  payments: HarborCashEvent[];
 };
 
+const moneyFormatter = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+
 export function formatMoney(value: number) {
-  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(value);
+  return moneyFormatter.format(value);
 }
 
 export function formatShortDate(date: Date) {
@@ -241,6 +219,20 @@ export function cardCycleForDate(card: CreditCardAccount, date: Date) {
   return { cycleStart, cycleEnd, dueDate };
 }
 
+const WEEK_WRAP_PREFIX = "one-time-cash:week-wrap:";
+
+export function weekWrapItemId(monthKey: string, weekIndex: number) {
+  return `${WEEK_WRAP_PREFIX}${monthKey}:${weekIndex}`;
+}
+
+export function getWeekWrap(states: DockItemState[], weekIndex: number) {
+  return states.find((state) => state.weekIndex === weekIndex && state.itemId.startsWith(WEEK_WRAP_PREFIX))
+    // Older savings entries were stored against the following week.
+    ?? states.find((state) => state.weekIndex === weekIndex + 1
+      && state.itemId.startsWith("one-time-cash:") && !state.itemId.startsWith(WEEK_WRAP_PREFIX)
+      && state.note === "Save under-budget money");
+}
+
 function cashDatesForCheckingItem(item: LineItem, state: DockItemState | undefined, weekIndex: number, week: HarborWeek, month: number, totalWeeks: number) {
   const doneDate = state?.status === "cleared" ? parseDateOnly(state.clearedAt) : null;
   if (doneDate) return [doneDate];
@@ -278,57 +270,50 @@ function dateIsInMonth(date: Date, year: number, month: number) {
 }
 
 function cardBudgetForecastByDueDate({
-  settings,
+  items,
+  cards,
   weeks,
   month,
   amounts,
-  spendLogs,
+  actualByItemWeekDueDate,
   dockStates,
 }: {
-  settings: AppSettings;
+  items: LineItem[];
+  cards: Map<string, { card: CreditCardAccount; anchorDate: Date | null }>;
   weeks: HarborWeek[];
   month: number;
   amounts: Record<string, Record<number, number>>;
-  spendLogs: SpendLogEntry[];
+  actualByItemWeekDueDate: Record<string, number>;
   dockStates: DockItemState[];
 }) {
-  const stateByItemWeek = new Map<string, DockItemState>();
-  dockStates.forEach((state) => stateByItemWeek.set(stateKey(state.itemId, state.weekIndex), state));
+  const stateByItemWeek = new Map(dockStates.map(state => [stateKey(state.itemId, state.weekIndex), state]));
 
-  const actualByItemWeekDueDate = spendLogs
-    .filter((entry) => isCardMethod(entry.paymentMethod))
-    .reduce<Record<string, number>>((totals, entry) => {
-      const card = settings.creditCards.find((candidate) => candidate.id === entry.paymentMethod);
-      const purchaseDate = parseDateOnly(entry.date);
-      if (!card || !purchaseDate) return totals;
-      const dueDate = cardCycleForDate(card, purchaseDate).dueDate;
-      const key = `${entry.rippleId}:${entry.weekIndex}:${card.id}:${isoDate(dueDate)}`;
-      return { ...totals, [key]: (totals[key] ?? 0) + entry.amount };
-    }, {});
+  const wrappedWeeks = new Set(weeks.flatMap((_, index) => getWeekWrap(dockStates, index) ? [index] : []));
 
-  return settings.lineItems.reduce<Record<string, number>>((totals, item) => {
+  return items.reduce<Record<string, number>>((totals, item) => {
     if (item.isIncome || getItemBehavior(item) === "credit_card_payment" || !isCardMethod(item.paymentMethod)) return totals;
 
-    const card = settings.creditCards.find((candidate) => candidate.id === item.paymentMethod);
-    if (!card) return totals;
-    const anchorDate = parseDateOnly(card.currentBalanceUpdatedAt);
+    const source = cards.get(item.paymentMethod);
+    if (!source) return totals;
+    const { card, anchorDate } = source;
+    const allowance = getRipplePlanType(item) !== "scheduled_expense";
 
     weeks.forEach((week, weekIndex) => {
       const state = stateByItemWeek.get(stateKey(item.id, weekIndex));
-      if (state?.status === "skipped") return;
+      if (state?.status === "skipped" || (allowance && state?.status !== "cleared" && wrappedWeeks.has(weekIndex))) return;
 
-      const stateAmount = Number(state?.actualAmount ?? state?.plannedAmount ?? 0);
       const planned = state?.actualAmount ?? state?.plannedAmount
         ?? budgetedForItemWeek(amounts, item, week, weekIndex, month, weeks.length, weeks[0]?.end.getFullYear());
-      if (planned <= 0 && stateAmount <= 0) return;
+      if (planned <= 0) return;
 
-      lineItemOccurrenceDatesForWeek(item, weekIndex, week.start, week.end, month, weeks.length).forEach((occurrenceDate) => {
+      const savedDate = (state?.status === "cleared" ? parseDateOnly(state.clearedAt) : null)
+        ?? parseDateOnly(state?.pendingUntil);
+      const occurrenceDates = savedDate ? [savedDate]
+        : lineItemOccurrenceDatesForWeek(item, weekIndex, week.start, week.end, month, weeks.length);
+      occurrenceDates.forEach((occurrenceDate) => {
         if (anchorDate && occurrenceDate <= anchorDate) return;
 
-        const cycle = cardCycleForDate(card, occurrenceDate);
-        if (occurrenceDate < cycle.cycleStart || occurrenceDate > cycle.cycleEnd) return;
-
-        const dueDateKey = isoDate(cycle.dueDate);
+        const dueDateKey = isoDate(cardCycleForDate(card, occurrenceDate).dueDate);
         const itemWeekDueKey = `${item.id}:${weekIndex}:${card.id}:${dueDateKey}`;
         const actualForOccurrence = actualByItemWeekDueDate[itemWeekDueKey] ?? 0;
         const remainingForecast = Math.max(planned - actualForOccurrence, 0);
@@ -343,7 +328,7 @@ function cardBudgetForecastByDueDate({
   }, {});
 }
 
-function buildScheduledCardPaymentEvents({
+export function buildScheduledCardPaymentEvents({
   settings,
   monthKey,
   weeks,
@@ -391,56 +376,53 @@ function buildScheduledCardPaymentEvents({
     .map(paymentEventFromState)
     .filter((event): event is NonNullable<typeof event> => Boolean(event));
 
-  const cardSpendByCardDueDate = cardSpendLogs
-    .filter((entry) => isCardMethod(entry.paymentMethod))
-    .reduce<Record<string, number>>((totals, entry) => {
-      const card = settings.creditCards.find((candidate) => candidate.id === entry.paymentMethod);
-      const purchaseDate = parseDateOnly(entry.date);
-      if (!card || !purchaseDate) return totals;
-      if (!dateIsInMonth(purchaseDate, sourceMonth.year, sourceMonth.month)) return totals;
-      const anchorDate = parseDateOnly(card.currentBalanceUpdatedAt);
-      if (anchorDate && purchaseDate <= anchorDate) return totals;
-      const dueDate = cardCycleForDate(card, purchaseDate).dueDate;
-      const key = `${card.id}:${isoDate(dueDate)}`;
-      return { ...totals, [key]: (totals[key] ?? 0) + entry.amount };
-    }, {});
+  const cards = new Map(settings.creditCards.map(card => [card.id, { card, anchorDate: parseDateOnly(card.currentBalanceUpdatedAt) }]));
+  const cardSpendByCardDueDate: Record<string, number> = {};
+  const actualByItemWeekDueDate: Record<string, number> = {};
+  for (const entry of cardSpendLogs) {
+    const source = cards.get(entry.paymentMethod);
+    if (!source) continue;
+    const purchaseDate = parseDateOnly(entry.date);
+    if (!purchaseDate) continue;
+    const countsAsNewSpending = dateIsInMonth(purchaseDate, sourceMonth.year, sourceMonth.month)
+      && (!source.anchorDate || purchaseDate > source.anchorDate);
+    if (entry.monthKey !== monthKey && !countsAsNewSpending) continue;
+    const dueDate = isoDate(cardCycleForDate(source.card, purchaseDate).dueDate);
+    if (entry.monthKey === monthKey) {
+      const key = `${entry.rippleId}:${entry.weekIndex}:${source.card.id}:${dueDate}`;
+      actualByItemWeekDueDate[key] = (actualByItemWeekDueDate[key] ?? 0) + entry.amount;
+    }
+    if (countsAsNewSpending) {
+      const key = `${source.card.id}:${dueDate}`;
+      cardSpendByCardDueDate[key] = (cardSpendByCardDueDate[key] ?? 0) + entry.amount;
+    }
+  }
   const cardBudgetForecastByCardDueDate = cardBudgetForecastByDueDate({
-    settings,
-    weeks,
-    month,
-    amounts,
-    spendLogs: cardSpendLogs,
-    dockStates,
+    items: settings.lineItems, cards, weeks, month, amounts, actualByItemWeekDueDate, dockStates,
   });
 
-  const projectedPayments = settings.creditCards.flatMap((card) => {
-    const anchorDate = parseDateOnly(card.currentBalanceUpdatedAt);
+  const projectedPayments = [...cards.values()].flatMap(({ card, anchorDate }) => {
     const anchorCycle = anchorDate ? cardCycleForDate(card, anchorDate) : null;
-    const allocatedClosedObligations = allocatedCardBalance(card, cardPaymentStates, anchorCycle ? isoDate(anchorCycle.dueDate) : "9999-12-31");
-    const activeAnchorAmount = Math.max(0, Number(card.currentBalance ?? 0) - allocatedClosedObligations);
     const projectedEntries = new Map<string, { date: Date; amount: number }>();
-
-    if (anchorCycle && activeAnchorAmount > 0 && dateIsInMonth(anchorCycle.cycleEnd, sourceMonth.year, sourceMonth.month)) {
-      projectedEntries.set(isoDate(anchorCycle.dueDate), { date: anchorCycle.dueDate, amount: activeAnchorAmount });
+    if (anchorCycle && dateIsInMonth(anchorCycle.cycleEnd, sourceMonth.year, sourceMonth.month)) {
+      const dueDate = isoDate(anchorCycle.dueDate);
+      const allocated = allocatedCardBalance(card, cardPaymentStates, dueDate);
+      const amount = Math.max(0, Number(card.currentBalance ?? 0) - allocated);
+      if (amount > 0) projectedEntries.set(dueDate, { date: anchorCycle.dueDate, amount });
     }
 
-    Object.entries(cardSpendByCardDueDate)
-      .filter(([key]) => key.startsWith(`${card.id}:`))
-      .forEach(([key, amount]) => {
-        const date = parseDateOnly(key.split(":").at(-1));
-        if (!date || amount <= 0) return;
-        const existing = projectedEntries.get(isoDate(date));
-        projectedEntries.set(isoDate(date), { date, amount: (existing?.amount ?? 0) + amount });
-      });
-
-    Object.entries(cardBudgetForecastByCardDueDate)
-      .filter(([key]) => key.startsWith(`${card.id}:`))
-      .forEach(([key, amount]) => {
-        const date = parseDateOnly(key.split(":").at(-1));
-        if (!date || amount <= 0) return;
-        const existing = projectedEntries.get(isoDate(date));
-        projectedEntries.set(isoDate(date), { date, amount: (existing?.amount ?? 0) + amount });
-      });
+    for (const totals of [cardSpendByCardDueDate, cardBudgetForecastByCardDueDate]) {
+      for (const [key, amount] of Object.entries(totals)) {
+        if (!key.startsWith(`${card.id}:`) || amount <= 0) continue;
+        const dueDate = key.split(":").at(-1)!;
+        const existing = projectedEntries.get(dueDate);
+        if (existing) existing.amount += amount;
+        else {
+          const date = parseDateOnly(dueDate);
+          if (date) projectedEntries.set(dueDate, { date, amount });
+        }
+      }
+    }
 
     return [...projectedEntries.values()].flatMap(({ date, amount }) => {
       const projectedId = `projected-card-payment:${card.id}:${isoDate(date)}`;
@@ -468,7 +450,22 @@ function buildScheduledCardPaymentEvents({
   return [...manualPayments, ...projectedPayments];
 }
 
-export function buildCurrentForwardBudgetSummary({
+export type BudgetWeekRow = {
+  item: LineItem;
+  budgeted: number;
+  spent: number;
+  remaining: number;
+  planned: number;
+  dockState?: DockItemState;
+};
+
+function budgetedAmount(planned: number, state?: DockItemState) {
+  if (state?.status === "skipped") return 0;
+  if (state?.status === "cleared") return Number(state.plannedAmount ?? planned);
+  return Number(state?.actualAmount ?? planned);
+}
+
+export function buildBudgetMonth({
   settings,
   weeks,
   month,
@@ -506,112 +503,101 @@ export function buildCurrentForwardBudgetSummary({
   const spendingItems = settings.lineItems.filter((item) => !item.isIncome && getItemBehavior(item) !== "credit_card_payment");
   const incomeItems = settings.lineItems.filter((item) => item.isIncome);
 
-  const budgetedForIndexes = (items: LineItem[], indexes: number[]) => indexes.reduce((sum, weekIndex) => {
-    const week = weeks[weekIndex];
-    if (!week) return sum;
-    return sum + items.reduce((itemSum, item) => {
-      const state = dockStates.find((candidate) => candidate.monthKey === monthKeyFor(year, month) && candidate.itemId === item.id && candidate.weekIndex === weekIndex);
-      const planned = budgetedForItemWeek(amounts, item, week, weekIndex, month, weeks.length, year);
-      const amount = state?.status === "skipped" ? 0 : state?.status === "adjusted" ? Number(state.actualAmount ?? planned) : state?.status === "cleared" ? Number(state.plannedAmount ?? planned) : planned;
-      return itemSum + amount;
-    }, 0);
-  }, 0);
+  const selectedMonth = monthKeyFor(year, month);
+  const statesByKey = new Map(dockStates.filter(state => state.monthKey === selectedMonth)
+    .map(state => [`${state.itemKind}:${stateKey(state.itemId, state.weekIndex)}`, state]));
+  const loggedByItemWeek = new Map<string, number>();
+  const loggedByItem = new Map<string, number>();
+  const loggedByWeek = new Map<number, number>();
+  const historyByItem = new Map<string, SpendLogEntry[]>();
+  const recentSpendLogs = [...spendLogs].sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt ?? "").localeCompare(a.createdAt ?? ""));
+  for (const log of recentSpendLogs) {
+    const key = stateKey(log.rippleId, log.weekIndex);
+    loggedByItemWeek.set(key, (loggedByItemWeek.get(key) ?? 0) + log.amount);
+    loggedByItem.set(log.rippleId, (loggedByItem.get(log.rippleId) ?? 0) + log.amount);
+    loggedByWeek.set(log.weekIndex, (loggedByWeek.get(log.weekIndex) ?? 0) + log.amount);
+    const history = historyByItem.get(log.rippleId);
+    if (history) history.push(log);
+    else historyByItem.set(log.rippleId, [log]);
+  }
 
-  const spentInIndexes = (indexes: number[]) => {
-    const logs = spendLogs.filter((entry) => indexes.includes(entry.weekIndex));
-    // Done is the alternative to a spend log, not an additional transaction.
-    const completed = dockStates.filter((state) => state.monthKey === monthKeyFor(year, month)
-      && state.itemKind === "ripple" && state.status === "cleared" && indexes.includes(state.weekIndex)
-      && spendingItems.some((item) => item.id === state.itemId)
-      && !logs.some((entry) => entry.rippleId === state.itemId && entry.weekIndex === state.weekIndex));
-    return logs.reduce((sum, entry) => sum + entry.amount, 0)
-      + completed.reduce((sum, state) => sum + Number(state.actualAmount ?? state.plannedAmount ?? 0), 0);
-  };
+  const datedPlans = new Map<string, number>();
+  for (const item of spendingItems) {
+    const date = parseDateOnly(item.preferredPaymentDate ?? item.paymentDueDate);
+    if (date && dateIsInMonth(date, year, month)) datedPlans.set(item.id, weekIndexForDate(weeks, date));
+  }
 
-  const plannedSpending = budgetedForIndexes(spendingItems, weeks.map((_, index) => index));
-  const spentSoFar = spentInIndexes(weeks.map((_, index) => index));
-  const remainingPlannedSpending = budgetedForIndexes(spendingItems, actionableWeekIndexes);
-  const remainingExpectedIncome = budgetedForIndexes(incomeItems, actionableWeekIndexes);
-  const historicalBudgeted = budgetedForIndexes(spendingItems, historicalWeekIndexes);
-  const historicalSpent = spentInIndexes(historicalWeekIndexes);
-  const thisWeekBudgeted = currentWeekIndex >= 0 ? budgetedForIndexes(spendingItems, [currentWeekIndex]) : 0;
-  const thisWeekSpent = currentWeekIndex >= 0 ? spentInIndexes([currentWeekIndex]) : 0;
-  const forwardSpent = spentInIndexes(actionableWeekIndexes);
+  const plannedByItem = new Map<string, number>();
+  const budgetWeeks = weeks.map((week, weekIndex) => {
+    const rows: BudgetWeekRow[] = [];
+    let budgeted = 0;
+    let spent = loggedByWeek.get(weekIndex) ?? 0;
+    for (const item of spendingItems) {
+      const key = stateKey(item.id, weekIndex);
+      // The month and week identify the saved occurrence, including after a Dock date change.
+      const dockState = statesByKey.get(`ripple:${key}`);
+      const datedWeek = datedPlans.get(item.id);
+      const planned = datedWeek === undefined ? budgetedForItemWeek(amounts, item, week, weekIndex, month, weeks.length, year)
+        : datedWeek === weekIndex ? item.defaultAmount : 0;
+      const rowBudgeted = budgetedAmount(planned, dockState);
+      const logged = loggedByItemWeek.get(key);
+      const completed = logged === undefined && dockState?.status === "cleared"
+        ? Number(dockState.actualAmount ?? dockState.plannedAmount ?? planned) : 0;
+      const rowSpent = logged ?? completed;
+      budgeted += rowBudgeted;
+      spent += completed;
+      plannedByItem.set(item.id, (plannedByItem.get(item.id) ?? 0) + planned);
+      if (planned > 0 || rowBudgeted > 0 || rowSpent !== 0 || dockState?.status === "skipped") {
+        rows.push({ item, planned, budgeted: rowBudgeted, spent: rowSpent, remaining: rowBudgeted - rowSpent, dockState });
+      }
+    }
+    return { rows, performance: { budgeted, spent, remaining: budgeted - spent } };
+  });
+
+  const totalFor = (indexes: number[], field: "budgeted" | "spent") =>
+    indexes.reduce((sum, index) => sum + budgetWeeks[index].performance[field], 0);
+  const allIndexes = weeks.map((_, index) => index);
+  const plannedSpending = totalFor(allIndexes, "budgeted");
+  const spentSoFar = totalFor(allIndexes, "spent");
+  const remainingPlannedSpending = totalFor(actionableWeekIndexes, "budgeted");
+  const remainingExpectedIncome = actionableWeekIndexes.reduce((sum, index) => sum + incomeItems.reduce((income, item) => {
+    const planned = budgetedForItemWeek(amounts, item, weeks[index], index, month, weeks.length, year);
+    return income + budgetedAmount(planned, statesByKey.get(`wave:${stateKey(item.id, index)}`));
+  }, 0), 0);
+  const historicalBudgeted = totalFor(historicalWeekIndexes, "budgeted");
+  const historicalSpent = totalFor(historicalWeekIndexes, "spent");
+  const forwardSpent = totalFor(actionableWeekIndexes, "spent");
 
   return {
-    currentWeekIndex,
-    earlierWeekCount: historicalWeekIndexes.length,
-    thisWeek: {
-      budgeted: thisWeekBudgeted,
-      spent: thisWeekSpent,
-      remaining: thisWeekBudgeted - thisWeekSpent,
-    },
-    restOfMonth: {
-      remainingPlannedSpending,
-      spent: forwardSpent,
-      remainingExpectedIncome,
-      availablePosition: remainingPlannedSpending - forwardSpent,
-    },
-    monthPosition: {
-      plannedSpending,
-      spentSoFar,
-      historicalBudgeted,
-      historicalSpent,
-      remainingPlannedSpending,
-      recordedRemaining: plannedSpending - spentSoFar,
+    weeks: budgetWeeks,
+    plannedByItem,
+    loggedByItem,
+    historyByItem,
+    recentSpendLogs,
+    summary: {
+      currentWeekIndex,
+      earlierWeekCount: historicalWeekIndexes.length,
+      thisWeek: budgetWeeks[currentWeekIndex]?.performance ?? { budgeted: 0, spent: 0, remaining: 0 },
+      restOfMonth: {
+        remainingPlannedSpending,
+        spent: forwardSpent,
+        remainingExpectedIncome,
+        availablePosition: remainingPlannedSpending - forwardSpent,
+      },
+      monthPosition: {
+        plannedSpending,
+        spentSoFar,
+        historicalBudgeted,
+        historicalSpent,
+        remainingPlannedSpending,
+        recordedRemaining: plannedSpending - spentSoFar,
+      },
     },
   };
 }
 
-export function buildBudgetGroups({
-  settings,
-  weeks,
-  month,
-  year,
-  amounts,
-  spendLogs,
-}: {
-  settings: AppSettings;
-  weeks: HarborWeek[];
-  month: number;
-  year?: number;
-  amounts: Record<string, Record<number, number>>;
-  spendLogs: SpendLogEntry[];
-}) {
-  const spendByItem = spendLogs.reduce<Record<string, number>>((totals, entry) => ({
-    ...totals,
-    [entry.rippleId]: (totals[entry.rippleId] ?? 0) + entry.amount,
-  }), {});
-
-  const items = settings.lineItems
-    .filter((item) => !item.isIncome && getItemBehavior(item) !== "credit_card_payment")
-    .map<HarborBudgetItem>((item) => {
-      const budgeted = weeks.reduce((sum, week, weekIndex) => {
-        return sum + budgetedForItemWeek(amounts, item, week, weekIndex, month, weeks.length, year);
-      }, 0);
-      const spent = spendByItem[item.id] ?? 0;
-      const planType = getRipplePlanType(item);
-      const monthlyCadence = planType === "monthly_allowance" || item.waveType === "oneTime" || item.recurrence?.type === "monthly" || item.recurrence?.unit === "months";
-      return { item, budgeted, spent, remaining: budgeted - spent, cadence: monthlyCadence ? "monthly" : "weekly" };
-    });
-
-  return items.reduce<HarborBudgetGroup[]>((groups, budgetItem) => {
-    const existing = groups.find((group) => group.category === budgetItem.item.category);
-    const group = existing ?? {
-      category: budgetItem.item.category,
-      budgeted: 0,
-      spent: 0,
-      remaining: 0,
-      weeklyItems: [],
-      monthlyItems: [],
-    };
-    group.budgeted += budgetItem.budgeted;
-    group.spent += budgetItem.spent;
-    group.remaining = group.budgeted - group.spent;
-    if (budgetItem.cadence === "weekly") group.weeklyItems.push(budgetItem);
-    else group.monthlyItems.push(budgetItem);
-    return existing ? groups : [...groups, group];
-  }, []);
+export function buildCurrentForwardBudgetSummary(input: Parameters<typeof buildBudgetMonth>[0]) {
+  return buildBudgetMonth(input).summary;
 }
 
 export function buildCashEvents({
@@ -625,6 +611,7 @@ export function buildCashEvents({
   dockStates,
   cardPaymentStates,
   buoys,
+  includeCardPayments = true,
 }: {
   settings: AppSettings;
   weeks: HarborWeek[];
@@ -636,6 +623,7 @@ export function buildCashEvents({
   dockStates: DockItemState[];
   cardPaymentStates?: DockItemState[];
   buoys: Buoy[];
+  includeCardPayments?: boolean;
 }) {
   const stateByItemWeek = new Map<string, DockItemState>();
   dockStates.forEach((state) => stateByItemWeek.set(stateKey(state.itemId, state.weekIndex), state));
@@ -650,6 +638,7 @@ export function buildCashEvents({
   const addEvent = (event: HarborCashEvent) => events.push(event);
 
   weeks.forEach((week, weekIndex) => {
+    const wrapped = Boolean(getWeekWrap(dockStates, weekIndex));
     settings.lineItems.forEach((item) => {
       if (getItemBehavior(item) === "credit_card_payment") return;
       const planType = getRipplePlanType(item);
@@ -680,7 +669,7 @@ export function buildCashEvents({
           const applies = lineItemAppliesToWeek(item, weekIndex, week.start, week.end, month, weeks.length) || hasWeekAmount(amounts, item, weekIndex);
           const state = stateByItemWeek.get(stateKey(item.id, weekIndex));
           const amount = Number(state?.actualAmount ?? amountForWeek(amounts, item, weekIndex));
-          if (!applies || state?.status === "skipped" || amount <= 0) return;
+          if (!applies || state?.status === "skipped" || (wrapped && state?.status !== "cleared") || amount <= 0) return;
           cashDatesForCheckingItem(item, state, weekIndex, week, month, weeks.length).forEach((date) => addEvent({
             id: `${monthKey}:${item.id}:${weekIndex}:${isoDate(date)}:checking-allowance`,
             date,
@@ -793,7 +782,9 @@ export function buildCashEvents({
       });
     });
 
-  buildScheduledCardPaymentEvents({ settings, monthKey, weeks, month, amounts, spendLogs, cardSpendLogs, dockStates, cardPaymentStates }).forEach(addEvent);
+  if (includeCardPayments) {
+    buildScheduledCardPaymentEvents({ settings, monthKey, weeks, month, amounts, spendLogs, cardSpendLogs, dockStates, cardPaymentStates }).forEach(addEvent);
+  }
 
   buoys.forEach((buoy) => {
     const sourceMonth = monthPartsFromKey(monthKey);
@@ -821,91 +812,82 @@ export function buildCashEvents({
 
 export function buildDockForecast(events: HarborCashEvent[], startingChecking: number, weeks: HarborWeek[]): HarborWeekForecast[] {
   let running = startingChecking;
-  const upcomingEvents = events.filter((event) => event.status !== "done");
+  const upcomingByDate = new Map<string, HarborCashEvent[]>();
+  for (const event of events) {
+    if (event.status === "done") continue;
+    const key = isoDate(event.date);
+    const group = upcomingByDate.get(key);
+    if (group) group.push(event);
+    else upcomingByDate.set(key, [event]);
+  }
 
   return weeks.map((week) => {
-    const weekEvents = upcomingEvents.filter((event) => event.date >= week.start && event.date <= week.end);
+    const weekEvents: HarborCashEvent[] = [];
     const starting = running;
     let inflows = 0;
     let outflows = 0;
     let lowest = running;
     let lowestDate = week.start;
     const days: HarborDockDay[] = [];
-    const grouped = new Map<string, HarborCashEvent[]>();
-    weekEvents.forEach((event) => grouped.set(isoDate(event.date), [...(grouped.get(isoDate(event.date)) ?? []), event]));
+    const points: HarborProjectionPoint[] = [{ date: week.start, balance: starting }];
+    const firstDay = new Date(week.start.getFullYear(), week.start.getMonth(), week.start.getDate());
 
-    [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([dateKey, dayEvents]) => {
-      dayEvents.sort((a, b) => eventSortValue(a) - eventSortValue(b) || a.label.localeCompare(b.label));
-      dayEvents.forEach((event) => {
+    for (const day = firstDay; day <= week.end; day.setDate(day.getDate() + 1)) {
+      const eventsForDay = upcomingByDate.get(isoDate(day));
+      if (!eventsForDay) continue;
+      const dayEvents = eventsForDay.filter(event => event.date >= week.start && event.date <= week.end);
+      if (!dayEvents.length) continue;
+      dayEvents.sort((a, b) => a.date.getTime() - b.date.getTime() || eventSortValue(a) - eventSortValue(b) || a.label.localeCompare(b.label));
+      for (const event of dayEvents) {
+        weekEvents.push(event);
         const impact = cashEventImpact(event);
         if (impact > 0) inflows += impact;
         else outflows += Math.abs(impact);
         running += impact;
+        points.push({ date: event.date, balance: running, event });
         if (running < lowest) {
           lowest = running;
           lowestDate = event.date;
         }
-      });
-      days.push({ date: parseDateOnly(dateKey) ?? week.start, events: dayEvents, ending: running });
-    });
+      }
+      days.push({ date: new Date(day), events: dayEvents, ending: running });
+    }
 
-    return { week, starting, inflows, outflows, ending: running, lowest, lowestDate, events: weekEvents, days };
+    return { week, starting, inflows, outflows, ending: running, lowest, lowestDate, events: weekEvents, days, points };
   });
 }
 
-export function buildDockProjection(events: HarborCashEvent[], startingChecking: number, startDate: Date, endDate: Date) {
-  let running = startingChecking;
-  const points: HarborProjectionPoint[] = [{ date: startDate, balance: running }];
-  const upcomingEvents = events
-    .filter((event) => event.status !== "done" && event.date >= startDate && event.date <= endDate)
-    .sort((a, b) => (
-      a.date.getTime() - b.date.getTime()
-      || eventSortValue(a) - eventSortValue(b)
-      || a.label.localeCompare(b.label)
-    ));
+export function buildCardObligations(
+  settings: AppSettings,
+  spendLogs: SpendLogEntry[],
+  cashEvents: HarborCashEvent[],
+  today = new Date(),
+): HarborCardObligation[] {
+  const projections = new Map<string, number>();
+  const paymentStates: DockItemState[] = [];
+  for (const event of cashEvents) {
+    if (event.kind !== "cardPayment") continue;
+    if (event.itemId.startsWith("projected-card-payment:")) projections.set(event.itemId, event.amount);
+    if (event.state) paymentStates.push(event.state);
+  }
 
-  upcomingEvents.forEach((event) => {
-    running += cashEventImpact(event);
-    points.push({ date: event.date, balance: running, event });
+  return settings.creditCards.map(card => {
+    const anchorDate = parseDateOnly(card.currentBalanceUpdatedAt) ?? today;
+    const { dueDate } = cardCycleForDate(card, anchorDate);
+    const dueKey = isoDate(dueDate);
+    const projected = projections.get(`projected-card-payment:${card.id}:${dueKey}`);
+    if (projected !== undefined) return { card, dueDate, amount: projected };
+
+    const allocated = allocatedCardBalance(card, paymentStates, dueKey);
+    const anchorAmount = Math.max(0, Number(card.currentBalance ?? 0) - allocated);
+    let newSpending = 0;
+    for (const entry of spendLogs) {
+      if (entry.paymentMethod !== card.id) continue;
+      const date = parseDateOnly(entry.date);
+      if (date && date > anchorDate && cardCycleForDate(card, date).dueDate.getTime() === dueDate.getTime()) {
+        newSpending += entry.amount;
+      }
+    }
+    return { card, dueDate, amount: anchorAmount + newSpending };
   });
-
-  return points;
-}
-
-export function buildCardObligations(settings: AppSettings, monthKey: string, spendLogs: SpendLogEntry[], cashEvents: HarborCashEvent[]): HarborCardObligation[] {
-  void monthKey;
-  return settings.creditCards.map((card) => {
-    const anchorDate = parseDateOnly(card.currentBalanceUpdatedAt) ?? new Date();
-    const activeCycle = cardCycleForDate(card, anchorDate);
-    const closedObligations = allocatedCardBalance(card, cashEvents.flatMap((event) => event.state ? [event.state] : []), isoDate(activeCycle.dueDate));
-    const anchorAmount = Math.max(0, Number(card.currentBalance ?? 0) - closedObligations);
-    const newSpending = spendLogs
-      .filter((entry) => {
-        if (entry.paymentMethod !== card.id) return false;
-        const date = parseDateOnly(entry.date);
-        if (!date) return false;
-        return date > anchorDate && cardCycleForDate(card, date).dueDate.getTime() === activeCycle.dueDate.getTime();
-      })
-      .reduce((sum, entry) => sum + entry.amount, 0);
-    const dueDate = activeCycle.dueDate;
-    const payments = cashEvents.filter((event) => event.kind === "cardPayment" && (event.cardId === card.id || event.label.toLowerCase().includes(card.label.toLowerCase())));
-    const projectedPayment = payments.find((event) => event.itemId === `projected-card-payment:${card.id}:${isoDate(dueDate)}`);
-    const amount = projectedPayment?.amount ?? anchorAmount + newSpending;
-    const scheduledByDue = payments
-      .filter((event) => event.date > activeCycle.cycleEnd && event.date <= dueDate)
-      .reduce((sum, event) => sum + event.amount, 0);
-    return {
-      card,
-      cycleStart: activeCycle.cycleStart,
-      cycleEnd: activeCycle.cycleEnd,
-      dueDate,
-      anchorAmount,
-      newSpending,
-      allocatedClosedObligations: closedObligations,
-      amount,
-      scheduled: scheduledByDue,
-      remaining: Math.max(0, amount - scheduledByDue),
-      payments,
-    };
-  }).filter((obligation) => obligation.amount > 0 || obligation.payments.length > 0 || Number(obligation.card.currentBalance ?? 0) > 0);
 }

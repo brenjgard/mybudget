@@ -1,5 +1,5 @@
-import { isoDate, monthKeyFor, buildDockProjection } from "./harbor-domain";
-import type { HarborCashEvent, HarborWeekForecast } from "./harbor-domain";
+import { isoDate, monthKeyFor } from "./harbor-domain";
+import type { HarborCashEvent } from "./harbor-domain";
 import type { DockItemState } from "./types";
 
 export function mergeDockEvents(events: HarborCashEvent[], states: DockItemState[] = []) {
@@ -47,11 +47,6 @@ export function mergeDockEvents(events: HarborCashEvent[], states: DockItemState
   ));
 }
 
-
-// Presentation uses the production projection points, including intra-day lows.
-export function weekProjection(week: HarborWeekForecast) {
-  return buildDockProjection(week.events, week.starting, week.week.start, week.week.end);
-}
 
 export function occurrenceKey(event: HarborCashEvent) {
   return `${event.sourceMonthKey}:${event.itemKind}:${event.weekIndex}:${event.itemId}`;

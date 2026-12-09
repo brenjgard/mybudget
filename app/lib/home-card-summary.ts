@@ -39,7 +39,17 @@ export function homeCardSummary(obligations: HarborCardObligation[], states: Doc
   const firstDue = rows.find(row => row.status !== "Paid" && row.amount > 0 && row.date);
   const next = firstDue ? { ...firstDue, amount: rows.filter(row => row.cardId === firstDue.cardId && row.date === firstDue.date && row.status !== "Paid").reduce((sum, row) => sum + row.amount, 0) } : undefined;
   // Home shows the latest paid statement per card; Fleet retains the full history.
-  const compactRows = rows.filter(row => row.status !== "Paid" || !rows.some(other => other.cardId === row.cardId && other.status === "Paid" && (other.date ?? "") > (row.date ?? "")));
-  return { rows: compactRows, stillToPay: stillToPay.reduce((sum, row) => sum + row.amount, 0), scheduled: scheduled.reduce((sum, row) => sum + row.amount, 0),
-    statementCount: stillToPay.length, paymentCount: scheduled.length, stillToPayCards: new Set(stillToPay.map(row => row.cardId)).size, scheduledCards: new Set(scheduled.map(row => row.cardId)).size, next };
+  const latestPaid = new Map<string, string>();
+  for (const row of rows) {
+    if (row.status === "Paid" && (row.date ?? "") >= (latestPaid.get(row.cardId) ?? "")) {
+      latestPaid.set(row.cardId, row.date ?? "");
+    }
+  }
+  return {
+    rows: rows.filter(row => row.status !== "Paid" || (row.date ?? "") === latestPaid.get(row.cardId)),
+    stillToPay: stillToPay.reduce((sum, row) => sum + row.amount, 0),
+    scheduled: scheduled.reduce((sum, row) => sum + row.amount, 0),
+    paymentCount: scheduled.length,
+    next,
+  };
 }
