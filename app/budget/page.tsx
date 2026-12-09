@@ -4,7 +4,7 @@ import { ActionSheet } from "../components/ActionSheet";
 import { FinancialInput } from "../components/FinancialInput";
 
 
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { budgetActions } from "../lib/budget-actions";
 import { DisclosureHeader } from "../components/DisclosureHeader";
@@ -69,6 +69,8 @@ export default function BudgetPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeSpend, setActiveSpend] = useState<SpendTarget | null>(null);
+  const spendOrigin = useRef<{ top: number; viewportHeight: number; focus: HTMLElement | null } | null>(null);
+  const addBudgetButton = useRef<HTMLButtonElement>(null);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<number, boolean>>({});
   const [showEarlierWeeks, setShowEarlierWeeks] = useState(false);
   const [wrappingWeek, setWrappingWeek] = useState<number | null>(null);
@@ -154,6 +156,7 @@ export default function BudgetPage() {
         if (!Number.isNaN(date.getTime())) {
           setYear(date.getFullYear()); setMonth(date.getMonth());
           setSpendDraft({ itemId: requestedItem.id, amount: "", paymentMethod: requestedItem.paymentMethod, date: requestedDate, note: "" });
+          spendOrigin.current = { top: 0, viewportHeight: window.visualViewport?.height ?? window.innerHeight, focus: null };
           setActiveSpend("global");
           window.history.replaceState(null, "", window.location.pathname);
         }
@@ -189,13 +192,55 @@ export default function BudgetPage() {
   }, [loadActivity, loadAttempt, month, monthKey, settings, weeks]);
 
   useEffect(() => {
-    if (!activeSpend) return;
-    window.requestAnimationFrame(() => {
-      const form = document.getElementById("budget-spend-form");
-      form?.scrollIntoView({ behavior: "smooth", block: "center" });
-      form?.querySelector<HTMLInputElement>("[data-spend-amount]")?.focus();
+    if (!monthReady) return;
+    if (activeSpend) {
+      const frame = window.requestAnimationFrame(() => {
+        const form = document.getElementById("budget-spend-form");
+        form?.querySelector<HTMLInputElement>("[data-spend-amount]")?.focus({ preventScroll: true });
+        form?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+
+    const origin = spendOrigin.current;
+    if (!origin) return;
+    spendOrigin.current = null;
+    const restore = () => window.scrollTo({ top: origin.top, behavior: "instant" });
+    const frame = window.requestAnimationFrame(() => {
+      if (origin.focus?.isConnected) origin.focus.focus({ preventScroll: true });
+      restore();
     });
-  }, [activeSpend]);
+
+    // On mobile the keyboard can finish closing after the form has unmounted.
+    const viewport = window.visualViewport;
+    if (!viewport || viewport.height >= origin.viewportHeight - 80) {
+      return () => window.cancelAnimationFrame(frame);
+    }
+    const afterKeyboard = () => {
+      if (viewport && viewport.height >= origin.viewportHeight - 80) {
+        restore();
+        viewport.removeEventListener("resize", afterKeyboard);
+      }
+    };
+    viewport.addEventListener("resize", afterKeyboard);
+    const timeout = window.setTimeout(() => viewport.removeEventListener("resize", afterKeyboard), 500);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timeout);
+      viewport.removeEventListener("resize", afterKeyboard);
+    };
+  }, [activeSpend, monthReady]);
+
+  function rememberSpendOrigin(focus: HTMLElement | null) {
+    if (spendOrigin.current) return;
+    spendOrigin.current = { top: window.scrollY, viewportHeight: window.visualViewport?.height ?? window.innerHeight, focus };
+  }
+
+  function closeSpendForm() {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.closest("#budget-spend-form")) focused.blur();
+    setActiveSpend(null);
+  }
 
   function changeMonth(value: string) {
     const [nextYear, nextMonth] = value.split("-").map(Number);
@@ -215,11 +260,12 @@ export default function BudgetPage() {
   function toggleWeek(weekIndex: number) {
     const hasSpendForm = activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex;
     const expanded = (expandedWeeks[weekIndex] ?? weekIndex === currentWeekIndex) || hasSpendForm;
-    if (expanded && hasSpendForm) setActiveSpend(null);
+    if (expanded && hasSpendForm) closeSpendForm();
     setExpandedWeeks((current) => ({ ...current, [weekIndex]: !expanded }));
   }
 
   function resetTransientUi() {
+    spendOrigin.current = null;
     setLoadedMonth(null);
     setLoadError(null);
     setActiveSpend(null);
@@ -250,6 +296,8 @@ export default function BudgetPage() {
   }
 
   function openSpendForm(item: LineItem, weekIndex?: number) {
+    const focused = document.activeElement;
+    rememberSpendOrigin(focused instanceof HTMLElement && !focused.closest("dialog") ? focused : null);
     setSpendError(null);
     setSpendDraft({
       itemId: item.id,
@@ -267,6 +315,7 @@ export default function BudgetPage() {
   function openGlobalSpend() {
     const item = selectedItem ?? budgetRows[0];
     if (!item) return;
+    rememberSpendOrigin(addBudgetButton.current);
     setSpendError(null);
     const date = defaultSpendDate;
     setSpendDraft({
@@ -303,7 +352,7 @@ export default function BudgetPage() {
       setSpendLogs((current) => [saved, ...current]);
       setSpendDraft((draft) => ({ ...draft, amount: "", note: "" }));
       setExpandedWeeks((current) => ({ ...current, [weekIndex]: true }));
-      setActiveSpend(null);
+      closeSpendForm();
     } catch (error) {
       setSpendError(error instanceof Error ? error.message : "Spending could not be saved. Check the amount and try again.");
     } finally {
@@ -472,7 +521,7 @@ export default function BudgetPage() {
       <div className="mx-auto max-w-[1120px] space-y-4 sm:space-y-6">
         <header className="grid grid-cols-[1fr_auto] items-center gap-2 sm:grid-cols-[auto_1fr_auto]">
           <h1 className="text-2xl font-bold">Budget</h1>
-          <button type="button" aria-label="Add to Budget" aria-haspopup="dialog" onClick={() => setShowAddMenu(true)} className="col-start-2 row-start-1 min-h-11 min-w-11 rounded-xl border border-harbor-teal-light bg-white text-2xl text-harbor-teal sm:col-start-3">+</button>
+          <button ref={addBudgetButton} type="button" aria-label="Add to Budget" aria-haspopup="dialog" onClick={() => setShowAddMenu(true)} className="col-start-2 row-start-1 min-h-11 min-w-11 rounded-xl border border-harbor-teal-light bg-white text-2xl text-harbor-teal sm:col-start-3">+</button>
           <div className="col-span-2 flex flex-wrap items-center justify-center gap-1 sm:col-span-1 sm:col-start-2 sm:row-start-1">
             <div className="flex w-full items-center justify-between gap-1 sm:w-auto">
               <button type="button" aria-label="Previous month" disabled={monthLoading || writing} onClick={() => nudgeMonth(-1)} className="min-h-11 min-w-11 rounded-lg text-2xl text-harbor-teal hover:bg-white disabled:opacity-45">&lsaquo;</button>
@@ -570,7 +619,7 @@ export default function BudgetPage() {
             settings={settings}
             onChange={setSpendDraft}
             onSave={logSpend}
-            onCancel={() => setActiveSpend(null)}
+            onCancel={closeSpendForm}
             error={spendError}
             saving={savingSpend}
             onSelectItem={(item) => {
@@ -607,7 +656,7 @@ export default function BudgetPage() {
             onAdjustRow={adjustBudgetRow}
             onChangeSpend={setSpendDraft}
             onSaveSpend={logSpend}
-            onCancelSpend={() => setActiveSpend(null)}
+            onCancelSpend={closeSpendForm}
             spendError={spendError}
             savingSpend={savingSpend}
             savingRowIds={savingRowIds}
@@ -640,7 +689,7 @@ export default function BudgetPage() {
                 onAdjustRow={adjustBudgetRow}
                 onChangeSpend={setSpendDraft}
                 onSaveSpend={logSpend}
-                onCancelSpend={() => setActiveSpend(null)}
+                onCancelSpend={closeSpendForm}
                 spendError={spendError}
                 savingSpend={savingSpend}
                 savingRowIds={savingRowIds}
@@ -684,7 +733,7 @@ export default function BudgetPage() {
                 onAdjustRow={adjustBudgetRow}
                 onChangeSpend={setSpendDraft}
                 onSaveSpend={logSpend}
-                onCancelSpend={() => setActiveSpend(null)}
+                onCancelSpend={closeSpendForm}
                 spendError={spendError}
                 savingSpend={savingSpend}
                 savingRowIds={savingRowIds}

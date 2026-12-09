@@ -145,6 +145,40 @@ if (process.argv.includes('--home-performance-only')) {
   }
   return;
 }
+if (process.argv.includes('--budget-spend-scroll-only')) {
+  for (const width of [390, 1440]) {
+    await send('Emulation.setDeviceMetricsOverride', {width, height: 600, deviceScaleFactor: 1, mobile: width === 390});
+    await navigate('/budget');
+    await waitFor("document.body.innerText.includes('Wrap Week')");
+    await evaluate("window.scrollTo({ top: 0, behavior: 'instant' })");
+    await click('Add to Budget');
+    await click('Log Spend');
+    await waitFor("document.activeElement.matches('[data-spend-amount]')");
+    await set('[data-spend-amount]', '13');
+    await evaluate("window.scrollTo({ top: 600, behavior: 'instant' })");
+    await evaluate("localStorage.setItem('fixture:fail', '1')");
+    await click('Save');
+    await waitFor("document.querySelector('#budget-spend-form')?.innerText.includes('Spending could not be saved')");
+    await click('Save');
+    await waitFor("!document.querySelector('#budget-spend-form') && window.scrollY <= 2");
+    assert.equal(await evaluate("document.activeElement.getAttribute('aria-label')"), 'Add to Budget');
+
+    const origin = await evaluate(`(() => {
+      const button = [...document.querySelectorAll('button')].find(e => e.textContent.trim() === 'Log Spend' && e.checkVisibility());
+      button.scrollIntoView({block:'center', behavior:'instant'});
+      button.focus({preventScroll:true});
+      return window.scrollY;
+    })()`);
+    await click('Log Spend');
+    await waitFor("document.activeElement.matches('[data-spend-amount]')");
+    await set('[data-spend-amount]', '7');
+    await click('Save');
+    await waitFor(`!document.querySelector('#budget-spend-form') && Math.abs(window.scrollY - ${origin}) <= 2`);
+  }
+  assert.deepEqual(errors, []);
+  console.log('PASS Budget Log Spend restores the global and inline scroll positions at mobile and desktop widths');
+  return;
+}
 if (process.argv.includes('--wrap-week-only')) {
   await viewport(390, true);
   await navigate('/budget');

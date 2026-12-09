@@ -7,7 +7,7 @@ const forecast={card,amount:500,dueDate:new Date(2026,10,15)};
 const statement={itemId:'card-statement:card:2026-10-15',itemKind:'credit_card_payment',status:'upcoming',actualAmount:1000,pendingUntil:'2026-10-15'};
 const payment=(id,amount,status)=>({itemId:'scheduled-card-payment:card:2026-10-15:'+id,itemKind:'credit_card_payment',actualAmount:amount,status,pendingUntil:'2026-10-15'});
 let result=homeCardSummary([forecast],[statement,payment('paid',200,'cleared'),payment('scheduled',600,'upcoming')]);
-assert.equal(result.stillToPay,200);assert.equal(result.scheduled,600);assert.equal(result.next.amount,800);
+assert.equal(result.stillToPay,200);assert.equal(result.scheduled,600);assert.equal(result.next.amount,600);
 assert.equal(result.rows.find(row=>row.status==='Projected next cycle').amount,500);
 result=homeCardSummary([forecast],[statement,payment('paid',200,'cleared'),payment('scheduled',900,'upcoming')]);
 assert.equal(result.stillToPay,0);assert.equal(result.scheduled,800);
@@ -24,3 +24,19 @@ console.log('PASS partial/full scheduling partitions unpaid dollars, over-schedu
 result=homeCardSummary([forecast],[statement,{...payment('early',300,'upcoming'),pendingUntil:'2026-10-12'},payment('later',500,'upcoming')]);
 assert.equal(result.next.date,'2026-10-12');assert.equal(result.next.amount,300);assert.equal(result.paymentCount,2);
 console.log('PASS next scheduled payment uses its actual payment date, not the statement due date.');
+
+const closedAt = '2026-10-14T12:00:00Z';
+const closed = { ...statement, actualAmount: 7220, status: 'cleared', clearedAt: closedAt };
+const clearedPayment = { ...payment('cleared', 7219, 'cleared'), statusUpdatedAt: closedAt };
+assert.equal(homeCardSummary([forecast], [closed, clearedPayment]).stillToPay, 0);
+const pendingPayment = { ...clearedPayment, status: 'upcoming' };
+const partial = homeCardSummary([forecast], [{ ...closed, status: 'pending' }, pendingPayment]);
+assert.equal(partial.stillToPay, 1);
+assert.equal(partial.next.amount, 7219);
+const legacyOpening = { ...statement, itemId: statement.itemId.replace('card-statement:', 'opening-card-payment:') };
+const duplicate = { ...pendingPayment, updatedAt: '2026-10-12T00:00:00Z' };
+const latest = { ...pendingPayment, actualAmount: 500, updatedAt: '2026-10-13T00:00:00Z' };
+const unique = homeCardSummary([forecast], [statement, legacyOpening, latest, duplicate]);
+assert.equal(unique.paymentCount, 1);
+assert.equal(unique.scheduled, 500);
+console.log('PASS explicitly closed statements leave no phantom remainder, genuine partial payments remain visible, and duplicate records count once.');

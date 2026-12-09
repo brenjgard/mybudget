@@ -7,20 +7,34 @@ export type HomeCardStatus = "Statement still to pay" | "Payment scheduled" | "P
 export type HomeCardRow = { id: string; cardId: string; label: string; status: HomeCardStatus; amount: number; date?: string };
 
 export function homeCardSummary(obligations: HarborCardObligation[], states: DockItemState[]) {
+  const byId = new Map<string, DockItemState>();
+  for (const state of states) {
+    if (state.itemKind !== "credit_card_payment") continue;
+    const previous = byId.get(state.itemId);
+    if (!previous || (state.updatedAt ?? state.statusUpdatedAt ?? "") >= (previous.updatedAt ?? previous.statusUpdatedAt ?? "")) {
+      byId.set(state.itemId, state);
+    }
+  }
+  const cardStates = [...byId.values()];
   const rows: HomeCardRow[] = [];
   for (const obligation of obligations) {
     const card = obligation.card;
-    const statements = states.filter(row => row.itemKind === "credit_card_payment" && row.status !== "skipped"
-      && /^(card-statement|opening-card-payment):/.test(row.itemId) && row.itemId.split(":")[1] === card.id);
+    const statements = cardStates.filter(row => {
+      if (row.status === "skipped" || row.itemId.split(":")[1] !== card.id) return false;
+      if (row.itemId.startsWith("card-statement:")) return true;
+      if (!row.itemId.startsWith("opening-card-payment:")) return false;
+      const replacement = byId.get(row.itemId.replace("opening-card-payment:", "card-statement:"));
+      return !replacement || replacement.status === "skipped";
+    });
     for (const statement of statements) {
-      const progress = statementProgress(statement, states);
+      const progress = statementProgress(statement, cardStates);
       // Partition unpaid dollars: scheduling covers an obligation but is not a payment receipt.
       const scheduled = Math.min(progress.outstanding, Math.max(0, progress.scheduled));
       const stillToPay = Math.max(0, progress.outstanding - scheduled);
       const base = { cardId: card.id, label: card.label, date: statement.pendingUntil ?? statement.itemId.split(":")[2] };
       if (stillToPay > 0) rows.push({ ...base, id: statement.itemId + ":remaining", status: "Statement still to pay", amount: stillToPay });
       let coverage = scheduled;
-      const payments = statement.itemId.startsWith("opening-card-payment:") ? [statement] : statementPayments(statement, states);
+      const payments = statement.itemId.startsWith("opening-card-payment:") ? [statement] : statementPayments(statement, cardStates);
       for (const payment of payments.filter(row => row.status !== "cleared" && row.status !== "skipped")) {
         const amount = Math.min(coverage, Math.max(0, paymentAmount(payment)));
         if (amount > 0) rows.push({ ...base, date: payment.pendingUntil ?? base.date, id: payment.itemId + ":scheduled", status: "Payment scheduled", amount });
@@ -37,7 +51,9 @@ export function homeCardSummary(obligations: HarborCardObligation[], states: Doc
   const stillToPay = rows.filter(row => row.status === "Statement still to pay");
   const scheduled = rows.filter(row => row.status === "Payment scheduled");
   const firstDue = rows.find(row => row.status !== "Paid" && row.amount > 0 && row.date);
-  const next = firstDue ? { ...firstDue, amount: rows.filter(row => row.cardId === firstDue.cardId && row.date === firstDue.date && row.status !== "Paid").reduce((sum, row) => sum + row.amount, 0) } : undefined;
+  const next = firstDue?.status === "Statement still to pay"
+    ? scheduled.find(row => row.cardId === firstDue.cardId && row.date === firstDue.date) ?? firstDue
+    : firstDue;
   // Home shows the latest paid statement per card; Fleet retains the full history.
   const latestPaid = new Map<string, string>();
   for (const row of rows) {

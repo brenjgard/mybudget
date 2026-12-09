@@ -19,7 +19,12 @@ export function statementProgress(statement: DockItemState, states: DockItemStat
   const amount = paymentAmount(statement);
   // Payment records are authoritative, including when a payment is undone in Dock.
   const hasPaymentHistory = states.some((row) => row.itemId.startsWith(statement.itemId.replace("card-statement:", "scheduled-card-payment:") + ":"));
-  const paid = payments.length || hasPaymentHistory ? payments.filter((row) => row.status === "cleared").reduce((sum, row) => sum + paymentAmount(row), 0)
+  // Fleet stamps the header and its payments together when the entire statement is paid.
+  const explicitlyClosed = statement.status === "cleared" && Boolean(statement.clearedAt)
+    && payments.length > 0 && payments.every(row => row.status === "cleared" && row.statusUpdatedAt === statement.clearedAt)
+    && !states.some(row => row.status === "skipped" && row.itemId.startsWith(statement.itemId.replace("card-statement:", "scheduled-card-payment:") + ":"));
+  const paid = explicitlyClosed ? amount
+    : payments.length || hasPaymentHistory ? payments.filter((row) => row.status === "cleared").reduce((sum, row) => sum + paymentAmount(row), 0)
     : statement.status === "cleared" ? amount : 0;
   const scheduled = payments.filter((row) => row.status !== "cleared").reduce((sum, row) => sum + paymentAmount(row), 0);
   return { amount, paid, scheduled, outstanding: Math.max(0, amount - paid), unscheduled: Math.max(0, amount - paid - scheduled),
