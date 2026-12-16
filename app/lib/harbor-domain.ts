@@ -484,9 +484,9 @@ export function buildBudgetMonth({
   dockStates?: DockItemState[];
   today?: Date;
 }) {
-  const currentWeekIndex = weekIndexForDate(weeks, today);
   const monthStart = new Date(year, month, 1);
-  const monthEnd = new Date(year, month + 1, 0);
+  const nextMonthStart = new Date(year, month + 1, 1);
+  const currentWeekIndex = today >= monthStart && today < nextMonthStart ? weekIndexForDate(weeks, today) : -1;
   const actionableWeekIndexes = weeks
     .map((_, index) => index)
     .filter((index) => {
@@ -497,7 +497,7 @@ export function buildBudgetMonth({
     .map((_, index) => index)
     .filter((index) => {
       if (currentWeekIndex >= 0) return index < currentWeekIndex;
-      return monthEnd < today;
+      return today >= nextMonthStart;
     });
 
   const spendingItems = settings.lineItems.filter((item) => !item.isIncome && getItemBehavior(item) !== "credit_card_payment");

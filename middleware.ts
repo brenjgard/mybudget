@@ -1,3 +1,4 @@
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { parseOnboarding } from "./app/lib/onboarding-state";
 import { NextResponse, type NextRequest } from "next/server";
 import { getSupabaseProjectHost, isApprovedBetaUserWithClient, type SupabaseLikeClient } from "./app/lib/beta-access-core";
@@ -23,9 +24,29 @@ function withCookies(from: NextResponse, to: NextResponse) {
 
 export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
-  const { response, user, supabase } = await updateSession(request);
+  // The auth route handlers manage their own cookies and do not need a refresh first.
+  if (pathname.startsWith("/auth/")) return NextResponse.next();
+
+  const { response, user, error, supabase } = await updateSession(request);
   const isPublic = isPublicPath(pathname);
   const isAuthEntry = isAuthEntryPath(pathname);
+
+  const authUnavailable = error && (
+    isAuthRetryableFetchError(error) || error.name === "AuthUnknownError"
+    || error.status === 429 || (error.status ?? 0) >= 500
+  );
+  if (authUnavailable) {
+    if (isPublic) return NextResponse.next();
+    return new NextResponse(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Harbor · Try again</title></head>
+<body><main><h1>Harbor couldn’t check your session</h1>
+<p>The sign-in service is temporarily unavailable.</p><p><a href="">Try again</a></p></main></body>
+</html>`, {
+      status: 503,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Retry-After": "5" },
+    });
+  }
 
   if (!user && !isPublic) {
     const betaUrl = new URL("/beta", request.url);

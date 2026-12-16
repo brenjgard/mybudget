@@ -3,6 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),
 const root=process.cwd(),buildDir=path.resolve(process.env.HARBOR_TEST_BUILD_DIR || '.next'),work=fs.mkdtempSync(path.join(os.tmpdir(),'harbor-dock-')),port=9335,webport=4335;
 const publicUrl=process.env.NEXT_PUBLIC_SUPABASE_URL || fs.readFileSync('.env.local','utf8').match(/^NEXT_PUBLIC_SUPABASE_URL\s*=\s*["']?([^\r\n"']+)/m)[1];
 const host=new URL(publicUrl).host;
+const fixtureDate = process.argv.includes('--past-wrap-week-only') ? '2026-10-01T16:00:00Z' : '2026-10-11T16:00:00Z';
 const uid='00000000-0000-4000-8000-000000000099';
 const exp=Math.floor(Date.now()/1000)+7200;
 const token=Buffer.from(JSON.stringify({alg:'HS256',typ:'JWT'})).toString('base64url')+'.'+Buffer.from(JSON.stringify({sub:uid,exp,role:'authenticated'})).toString('base64url')+'.test';
@@ -19,7 +20,7 @@ const evaluate=async expression=>(await send('Runtime.evaluate',{expression,retu
 await send('Page.enable');await send('Runtime.enable');
 await send('Page.addScriptToEvaluateOnNewDocument',{source:`document.cookie=${JSON.stringify(cookie)};
 const fixtureUser=${JSON.stringify(session.user)};
-const NativeDate=Date;window.Date=class extends NativeDate { constructor(...args){super(...(args.length?args:['2026-10-11T16:00:00Z']));} static now(){return new NativeDate('2026-10-11T16:00:00Z').getTime();} };
+const NativeDate=Date;window.Date=class extends NativeDate { constructor(...args){super(...(args.length?args:[${JSON.stringify(fixtureDate)}]));} static now(){return new NativeDate(${JSON.stringify(fixtureDate)}).getTime();} };
 const originalFetch=window.fetch.bind(window);
 window.fetch=async(input,options={})=>{
  const url=new URL(typeof input==='string'?input:input.url,location.origin);if(url.host!==${JSON.stringify(host)})return originalFetch(input,options);
@@ -177,6 +178,23 @@ if (process.argv.includes('--budget-spend-scroll-only')) {
   }
   assert.deepEqual(errors, []);
   console.log('PASS Budget Log Spend restores the global and inline scroll positions at mobile and desktop widths');
+  return;
+}
+if (process.argv.includes('--past-wrap-week-only')) {
+  await viewport(390, true);
+  await navigate('/budget');
+  await waitFor("document.body.innerText.includes('Wrap Week')");
+  await click('Previous month');
+  await waitFor("document.body.innerText.includes('Show 5 Earlier Weeks')");
+  await click('Show 5 Earlier Weeks');
+  const label = await evaluate(`document.querySelector('button[aria-label^="Wrap week of"]').getAttribute('aria-label')`);
+  await click(label);
+  assert.equal(await evaluate("document.querySelector('#wrap-week-options select').value"), '4');
+  await click('Leave It');
+  assert.ok((await states()).some(row => row.month_key === '2026-09' && row.week_index === 4 && row.note === 'Left in checking'));
+  assert.equal(await evaluate(`[...document.querySelectorAll('button')].some(button => button.getAttribute('aria-label') === ${JSON.stringify(label)})`), false);
+  assert.deepEqual(errors, []);
+  console.log('PASS the final week of a prior month can be wrapped from Earlier Weeks across a shared calendar week');
   return;
 }
 if (process.argv.includes('--wrap-week-only')) {

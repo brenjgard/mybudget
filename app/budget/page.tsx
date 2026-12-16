@@ -71,6 +71,7 @@ export default function BudgetPage() {
   const [activeSpend, setActiveSpend] = useState<SpendTarget | null>(null);
   const spendOrigin = useRef<{ top: number; viewportHeight: number; focus: HTMLElement | null } | null>(null);
   const addBudgetButton = useRef<HTMLButtonElement>(null);
+  const wrapWeekPicker = useRef<HTMLSelectElement>(null);
   const [expandedWeeks, setExpandedWeeks] = useState<Record<number, boolean>>({});
   const [showEarlierWeeks, setShowEarlierWeeks] = useState(false);
   const [wrappingWeek, setWrappingWeek] = useState<number | null>(null);
@@ -103,7 +104,7 @@ export default function BudgetPage() {
 
   const budgetRows = useMemo(() => settings?.lineItems.filter((item) => !item.isIncome && getItemBehavior(item) !== "credit_card_payment") ?? [], [settings]);
   const rowsById = useMemo(() => new Map(budgetRows.map((item) => [item.id, item])), [budgetRows]);
-  const currentWeekIndex = useMemo(() => weekIndexForDate(weeks, now), [now, weeks]);
+  const currentWeekIndex = today >= monthStart && today <= monthEnd ? weekIndexForDate(weeks, today) : -1;
   const selectedItem = rowsById.get(spendDraft.itemId) ?? budgetRows[0];
 
   const weekIndices = weeks.map((_, index) => index);
@@ -507,6 +508,14 @@ export default function BudgetPage() {
   const wrappableWeeks = !monthReady ? [] : [...earlierWeekIndices, ...(currentWeekIndex >= 0 ? [currentWeekIndex] : [])]
     .filter((index) => !savedStatusForWeek(index) && weekRows(index).length > 0);
 
+  function openEarlierWeekWrap(weekIndex: number) {
+    setWrappingWeek(weekIndex);
+    window.requestAnimationFrame(() => {
+      wrapWeekPicker.current?.focus({ preventScroll: true });
+      wrapWeekPicker.current?.scrollIntoView({ block: "center" });
+    });
+  }
+
   if (!loadActivity || !settings) {
     return (
       <main className="flex flex-1 items-center justify-center bg-harbor-offwhite text-harbor-navy">
@@ -561,7 +570,7 @@ export default function BudgetPage() {
                 <>
                   <label className="mt-3 flex flex-wrap items-center gap-2 text-sm font-semibold">
                     Budget week
-                    <select value={wrappingWeek} disabled={savingWrapWeek !== null}
+                    <select ref={wrapWeekPicker} value={wrappingWeek} disabled={savingWrapWeek !== null}
                       onChange={(event) => setWrappingWeek(Number(event.target.value))}
                       className="min-h-11 rounded-md border border-slate-200 bg-white px-2">
                       {wrappableWeeks.map((index) => (
@@ -712,33 +721,42 @@ export default function BudgetPage() {
           <section className="space-y-2">
             <h2 className="text-sm font-bold uppercase tracking-wide text-harbor-navy/50">Earlier Weeks</h2>
             {earlierWeekIndices.map((weekIndex) => (
-              <WeekSection
-                key={weeks[weekIndex]?.label}
-                title={weeks[weekIndex]?.label ?? ""}
-                weekIndex={weekIndex}
-                weekLabel={weeks[weekIndex]?.label ?? ""}
-                rows={weekRows(weekIndex)}
-                performance={weekPerformance(weekIndex)}
-                status={savedStatusForWeek(weekIndex)}
-                wrappedSavings={getWeekWrap(dockStates, weekIndex)?.plannedAmount}
-                isExpanded={Boolean(expandedWeeks[weekIndex]) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex}
-                isFeatured={false}
-                isPast
-                activeSpend={activeSpend}
-                settings={settings}
-                spendDraft={spendDraft}
-                rowsById={rowsById}
-                onOpenSpend={openSpendForm}
-                onMarkRow={markBudgetRow}
-                onAdjustRow={adjustBudgetRow}
-                onChangeSpend={setSpendDraft}
-                onSaveSpend={logSpend}
-                onCancelSpend={closeSpendForm}
-                spendError={spendError}
-                savingSpend={savingSpend}
-                savingRowIds={savingRowIds}
-                onToggle={() => toggleWeek(weekIndex)}
-              />
+              <div key={weeks[weekIndex]?.label} className="space-y-1">
+                <WeekSection
+                  title={weeks[weekIndex]?.label ?? ""}
+                  weekIndex={weekIndex}
+                  weekLabel={weeks[weekIndex]?.label ?? ""}
+                  rows={weekRows(weekIndex)}
+                  performance={weekPerformance(weekIndex)}
+                  status={savedStatusForWeek(weekIndex)}
+                  wrappedSavings={getWeekWrap(dockStates, weekIndex)?.plannedAmount}
+                  isExpanded={Boolean(expandedWeeks[weekIndex]) || activeSpend !== null && activeSpend !== "global" && activeSpend.weekIndex === weekIndex}
+                  isFeatured={false}
+                  isPast
+                  activeSpend={activeSpend}
+                  settings={settings}
+                  spendDraft={spendDraft}
+                  rowsById={rowsById}
+                  onOpenSpend={openSpendForm}
+                  onMarkRow={markBudgetRow}
+                  onAdjustRow={adjustBudgetRow}
+                  onChangeSpend={setSpendDraft}
+                  onSaveSpend={logSpend}
+                  onCancelSpend={closeSpendForm}
+                  spendError={spendError}
+                  savingSpend={savingSpend}
+                  savingRowIds={savingRowIds}
+                  onToggle={() => toggleWeek(weekIndex)}
+                />
+                {wrappableWeeks.includes(weekIndex) && (
+                  <button type="button" aria-label={`Wrap week of ${weeks[weekIndex].label}`}
+                    aria-controls="wrap-week-options" disabled={savingWrapWeek !== null}
+                    onClick={() => openEarlierWeekWrap(weekIndex)}
+                    className="min-h-11 rounded-md px-3 text-sm font-semibold text-harbor-teal disabled:opacity-50">
+                    Wrap Week
+                  </button>
+                )}
+              </div>
             ))}
           </section>
         )}
